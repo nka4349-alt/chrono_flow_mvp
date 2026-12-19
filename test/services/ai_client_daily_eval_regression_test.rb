@@ -208,12 +208,13 @@ class AiClientDailyEvalRegressionTest < ActiveSupport::TestCase
     end
   end
 
-  def assert_multi_event_contract(input, expected_provider:, expected_titles:, expected_starts:, expected_durations:)
+  def assert_multi_event_contract(input, expected_provider:, expected_titles:, expected_starts:, expected_durations:,
+                                  context: BASE_CONTEXT)
     assert_equal expected_titles.length, expected_starts.length, "input=#{input.inspect}"
     assert_equal expected_titles.length, expected_durations.length, "input=#{input.inspect}"
 
     assert_no_difference('Event.count', "input=#{input.inspect}") do
-      response, remote_called = ai_response_with_remote_sentinel(input)
+      response, remote_called = ai_response_with_remote_sentinel(input, context: context)
       recs = recommendations(response)
 
       refute remote_called, "input=#{input.inspect}"
@@ -240,6 +241,50 @@ class AiClientDailyEvalRegressionTest < ActiveSupport::TestCase
       actual_starts = recs.map { |rec| Time.iso8601(rec.fetch('start_at')) }
       assert_equal expected_starts.uniq.length, actual_starts.uniq.length, "input=#{input.inspect}"
     end
+  end
+
+  test 'CF-02F keeps only the two literal names in the preview and payload' do
+    assert_multi_event_contract(
+      '今日の22時に30分の「CF-02F テスト休憩」、来週火曜の10時に1時間の「CF-02F テスト集中作業」の候補をください。候補だけを表示し、保存や通知はしないでください。',
+      context: BASE_CONTEXT.merge(now: '2026-09-21T20:44:33+09:00'),
+      expected_provider: 'rails-local-multi-explicit-events-v1',
+      expected_titles: ['CF-02F テスト休憩', 'CF-02F テスト集中作業'],
+      expected_starts: %w[2026-09-21T22:00:00+09:00 2026-09-29T10:00:00+09:00],
+      expected_durations: [30, 60]
+    )
+  end
+
+  test 'CF-02F distinguishes terminal candidate requests from literal title text' do
+    {
+      '「朝礼」、明後日11時に「仕様の候補をください」の候補をください。' => %w[朝礼 仕様の候補をください],
+      '「第1回」、明後日11時に「API V3」の候補を提案してください。' => ['第1回', 'API V3'],
+      '「資料、1800会議」、明後日11時に「通知して」の候補をください' => %w[資料、1800会議 通知して],
+      '要件整理、明後日11時に設計確認 の 候補 を 下さい。' => %w[要件整理 設計確認],
+      '「朝礼」の確認、明後日11時に設計確認(仕様の候補をください)' => %w[「朝礼」の確認 設計確認(仕様の候補をください)]
+    }.each do |request, titles|
+      assert_multi_event_contract(
+        "明日10時に#{request}", expected_provider: 'rails-local-multi-explicit-events-v1',
+        expected_titles: titles, expected_starts: %w[2026-08-16T10:00:00+09:00 2026-08-17T11:00:00+09:00],
+        expected_durations: [60, 60]
+      )
+    end
+  end
+
+  test 'CF-02F applies the same naming rule without the preview-only footer' do
+    assert_multi_event_contract(
+      '今日の18時に30分の「CF-API後 テスト休憩」、来週火曜の10時に1時間の「CF-API後 テスト集中作業」の候補をください。',
+      context: BASE_CONTEXT.merge(now: '2026-09-19T09:24:00+09:00'),
+      expected_provider: 'rails-local-multi-explicit-events-v1',
+      expected_titles: ['CF-API後 テスト休憩', 'CF-API後 テスト集中作業'],
+      expected_starts: %w[2026-09-19T18:00:00+09:00 2026-09-22T10:00:00+09:00],
+      expected_durations: [30, 60]
+    )
+  end
+
+  test 'CF-02F keeps real reminder requests outside quoted titles' do
+    client = Ai::Client.new(context: BASE_CONTEXT, user_message: '')
+    assert client.send(:reminder_request?, '「会議」の10分前に通知して')
+    refute client.send(:reminder_request?, '明日14時に「通知して」の候補をください')
   end
 
   test 'CF-DATETIME-TODAY creates an unset-content draft from time and duration' do
