@@ -98,7 +98,11 @@ module Ai
     MULTI_EVENT_TERMINAL_FRAMING_PATTERN = /
       [ \t　]*
       (?:
-        の[ \t　]*予定候補[ \t　]*を[ \t　]*
+        (?<direct_candidates>の[ \t　]*候補[ \t　]*を[ \t　]*
+          (?:ください|下さい|(?:提案して|作って|作成して)(?:[ \t　]*(?:ください|下さい))?)
+        )
+        |
+        の[ \t　]*予定(?:候補)?[ \t　]*を[ \t　]*
         (?:
           作って(?:[ \t　]*(?:ください|下さい))? |
           作る |
@@ -107,13 +111,15 @@ module Ai
         |
         を[ \t　]*
         (?:(?:\d+(?:\.\d+)?[ \t　]*(?:時間[ \t　]*半|時間(?:[ \t　]*\d+[ \t　]*分)?|分))[ \t　]*の[ \t　]*)?
-        予定候補[ \t　]*として[ \t　]*
+        予定(?:候補)?[ \t　]*として[ \t　]*
         (?:
           整理して(?:[ \t　]*(?:ください|下さい))? |
           整理する |
           まとめて(?:[ \t　]*(?:ください|下さい))? |
           まとめる
         )
+        |
+        を[ \t　]*(?:空いている時間に入れて|おすすめして|登録候補にして)(?:[ \t　]*(?:ください|下さい))?
       )
       [ \t　]*
       (?:[。.！!？?][ \t　]*)?
@@ -234,6 +240,23 @@ module Ai
       )
     /ix.freeze
     NUMERIC_LIST_MARKER_LOOKAHEAD_BYTES = 512
+
+    COMPACT_AMOUNT_UNIT = /
+      (?:[万億兆]?円|ドル|ユーロ|%|メートル|キロ|kg|km|m|
+         [人名個件冊点匹台本枚](?=\z|[ \t、。]|の|に|で|を|と|が|は|参加))
+    /ix.freeze
+    # In "1800から2人で会議" the small count qualifies the meeting, not the clock.
+    COMPACT_AMOUNT_RANGE_END = /
+      (?:から(?!\s*\d{1,3}\s*[人名件](?:で|の))|[〜~-])\s*\d+\s*#{COMPACT_AMOUNT_UNIT}
+    /x.freeze
+    COMPACT_TIME_CUE = /に(?!ついて|関して|関する|関わる|よる|よって)|から|まで|頃|ごろ|開始|以降|以前|〜|~|-/.freeze
+    COMPACT_ACTIVITY_SUFFIX = /
+      \A(?:の|で)?[ \t]*(?:
+        #{SCHEDULE_SYNTAX_ACTIVITY_PATTERN.source} | 予算会議 | トレーニング |
+        [\p{Han}々\p{Hiragana}\p{Katakana}ー]{1,18}と(?:会う|会議)
+      )
+    /x.freeze
+    REMINDER_KEYWORD = /リマインダー|通知|知らせて|アラート|remind/i.freeze
 
     CLOCK_TOKEN_PATTERN = /
       (?<![\d〇零一二三四五六七八九十百千万億])
@@ -1819,6 +1842,7 @@ module Ai
         assistant_message: "以下#{events.length}件の予定候補を作成しました。#{past_notice}",
         reason: '同じ文の中に複数の予定指定があったため、別々の予定候補に分解しました。',
         events: events,
+        literal_titles: multi_event_terminal_framing(clauses.last)&.dig(:direct_candidates),
         provider: 'rails-local-multi-explicit-events-v1'
       )
     end
@@ -2698,7 +2722,7 @@ module Ai
           title: title_descriptor[:title],
           activity_title: title_descriptor[:activity_title]
         )
-        title = clean_activity_title(title_descriptor[:activity_title].presence || title_descriptor[:title])
+        title = multi_event_display_title(title_descriptor, original_clause)
         timing = parse_local_schedule_timing(structural_clause, default_duration: nil)
         duration = timing[:duration_minutes].presence || shared_duration.presence || default_duration_minutes_for_title(title)
         date_anchor = first_local_date_from_text(structural_clause)
@@ -2775,6 +2799,7 @@ module Ai
         assistant_message: "曜日ごとの指定を読み取り、#{events.length}件の予定候補に分けました。内容と日時を確認してから追加してください。",
         reason: '複数の曜日と予定内容を、それぞれ独立した予定候補として分解しました。',
         events: events,
+        literal_titles: framing_clause_index && multi_event_terminal_framing(clauses[framing_clause_index])&.dig(:direct_candidates),
         provider: 'rails-local-weekday-multi-event-v1'
       )
     end
@@ -2859,6 +2884,7 @@ module Ai
 
       {
         source: source,
+        direct_candidates: match[:direct_candidates].present?,
         begin_index: match.begin(0),
         end_index: match.end(0)
       }
@@ -2938,6 +2964,14 @@ module Ai
           restore_multi_event_title_literals(descriptor[:activity_title], literals)
         )
       )
+    end
+
+    def multi_event_display_title(descriptor, clause)
+      if descriptor[:participant_names].present? && compact_clock_present?(clause)
+        clean_activity_title(descriptor[:title])
+      else
+        clean_activity_title(descriptor[:activity_title].presence || descriptor[:title])
+      end
     end
 
     def mask_multi_event_title_literals(text)
@@ -3741,15 +3775,21 @@ events = 8.times.map do |i|
       }
     end
 
-    def build_local_candidates_response(assistant_message:, reason:, events:, provider:)
+    def build_local_candidates_response(assistant_message:, reason:, events:, provider:, literal_titles: false)
       return invalid_generated_event_time_range_response unless events.all? { |event| positive_local_event_time_range?(event) }
 
       {
         assistant_message: assistant_message,
         recommendations: events.map do |event|
+          title = clean_activity_title(event['title'])
+          # Keep quotes through parsing so words inside a name cannot become scheduling instructions.
+          if literal_titles && title.start_with?('「', '『', '"') && protected_text_spans(title) == [0...title.length]
+            title = title[1...-1].strip.presence || title
+            event = event.merge('title' => title)
+          end
           {
             'kind' => 'draft_event',
-            'title' => clean_activity_title(event['title']),
+            'title' => title,
             'description' => event['description'],
             'reason' => reason,
             'start_at' => event['start_at'],
@@ -4959,6 +4999,14 @@ events = 8.times.map do |i|
       normalized_right = normalize_japanese(right).strip
       return false if normalized_left.blank? || normalized_right.blank?
       return false if pending_list_marker_before_comma?(normalized_left)
+      if normalized_right.match?(/\A\d{4}(?!\d|年\d{1,2}月)/)
+        return false if numeric_list_before_compact_clock?(normalized_left, normalized_right[4..].lstrip)
+        return false if scan_text_delimiters(normalized_left, ignored_closing_byte_indexes: {})[:error]
+        if normalized_right.match?(/\A\d{4}\s*(?:#{COMPACT_AMOUNT_UNIT}|#{COMPACT_AMOUNT_RANGE_END})/) &&
+           normalized_right.match?(SCHEDULE_SYNTAX_ACTIVITY_PATTERN) && compact_clock_present?(normalized_left)
+          return true
+        end
+      end
       return true if interpunct_event_clause_start?(normalized_right)
       return false if normalized_left.match?(/\d\z/) || normalized_right.match?(/\A\d/)
       return false if latin_compound_title_continuation?(normalized_left, normalized_right)
@@ -5201,6 +5249,8 @@ events = 8.times.map do |i|
         names << name if known_participant_mentioned?(normalized, name, prefix_cue: prefix_cue, suffix_cue: suffix_cue)
       end
       normalized.scan(/(?<name>[^\s、。\/\d]+?(?:さん|くん|君|ちゃん)?|[a-zA-Z][a-zA-Z0-9_\-]{0,20})(?:と|との)(?=会議|定例|打ち合わせ|ミーティング|飲み会|飲み|食事|ご飯|ごはん|ランチ|ディナー|旅行|通院|病院|レビュー|チャット|会う|遊ぶ|相談|予定)/) do
+        next if participant_count_phrase?(Regexp.last_match)
+
         name = clean_participant_name(Regexp.last_match[:name].to_s)
         names << name if valid_participant_name?(name)
       end
@@ -5409,6 +5459,10 @@ events = 8.times.map do |i|
         current_title = recommendation[:title] || recommendation['title']
         payload = recommendation[:payload] || recommendation['payload']
         payload_title = payload.respond_to?(:to_h) ? (payload[:title] || payload['title']) : nil
+        # Keep the composed name in sync with the nested single-event payload.
+        next if payload.is_a?(Hash) && payload['participant_names'].present? &&
+                current_title == compose_local_event_title(override_title, payload['participant_names']) &&
+                compact_clock_present?(@user_message)
 
         if should_override_ai_title?(current_title, override_title) || should_override_ai_title?(payload_title, override_title)
           write_hash_title(recommendation, override_title)
@@ -5439,6 +5493,10 @@ events = 8.times.map do |i|
       hash['title'] = title unless wrote
     end
 
+    def participant_count_phrase?(match)
+      match[0].start_with?('名の', '人の') && match.pre_match.match?(/\d\s*\z/)
+    end
+
     def remove_participant_phrases(text)
       preserved = normalize_japanese_preserve_case(text)
       known_contact_names.each do |name|
@@ -5446,7 +5504,9 @@ events = 8.times.map do |i|
         next if normalized_name.blank?
         preserved = preserved.gsub(/#{Regexp.escape(normalized_name)}(?:さん|くん|君|ちゃん)?(?:と|との)/i, '')
       end
-      preserved.gsub(/[^\s、。\/\d]+?(?:さん|くん|君|ちゃん)?(?:と|との)(?=会議|定例|打ち合わせ|打合せ|ミーティング|飲み会|飲み|食事|ご飯|ごはん|ランチ|ディナー|旅行|通院|病院|レビュー|チャット|会う|遊ぶ|相談|予定)/, '')
+      preserved.gsub(/[^\s、。\/\d]+?(?:さん|くん|君|ちゃん)?(?:と|との)(?=会議|定例|打ち合わせ|打合せ|ミーティング|飲み会|飲み|食事|ご飯|ごはん|ランチ|ディナー|旅行|通院|病院|レビュー|チャット|会う|遊ぶ|相談|予定)/) do |phrase|
+        participant_count_phrase?(Regexp.last_match) ? phrase : ''
+      end
     end
 
     def remove_local_location_phrases(text)
@@ -5838,8 +5898,20 @@ events = 8.times.map do |i|
     end
 
     def reminder_request?(text)
-      normalize_japanese(text).split(/[。\r\n、,;；]/).any? do |fragment|
-        fragment.match?(/リマインダー|通知|知らせて|アラート|remind/i) &&
+      source = normalize_japanese(text)
+      return false unless source.match?(REMINDER_KEYWORD)
+
+      # A quoted event name can contain a reminder phrase. Keep any real request outside it.
+      if source.match?(/[「『"]/)
+        scan_text_delimiters(source, ignored_closing_byte_indexes: {})[:spans].reverse_each do |span|
+          literal = source[span]
+          next unless literal.start_with?('「', '『', '"') && PROTECTED_TEXT_DELIMITER_PAIRS[literal[0]] == literal[-1]
+
+          source[span] = ' '
+        end
+      end
+      source.split(/[。\r\n、,;；]/).any? do |fragment|
+        fragment.match?(REMINDER_KEYWORD) &&
           !negative_operation_control_fragment?(fragment.strip)
       end
     end
@@ -6181,7 +6253,7 @@ events = 8.times.map do |i|
     def parse_multi_explicit_event_clause(original_clause, shared_date, title_source: original_clause)
       original_descriptor = local_event_descriptor(original_clause)
       title_descriptor = multi_event_title_descriptor(title_source)
-      title = clean_activity_title(title_descriptor[:activity_title].presence || title_descriptor[:title])
+      title = multi_event_display_title(title_descriptor, original_clause)
       timing = parse_local_schedule_timing(original_clause, default_duration: 60)
       {
         clause: original_clause,
@@ -6508,6 +6580,7 @@ events = 8.times.map do |i|
 
         tokens << {
           raw: match[0],
+          compact: match[:compact_hour].present?,
           hour: hour,
           minute: minute,
           period: match[:period],
@@ -6521,14 +6594,25 @@ events = 8.times.map do |i|
       { source: source, tokens: tokens }
     end
 
+    def compact_clock_present?(text)
+      explicit_time_matches(text).any? { |token| token[:compact] }
+    end
+
+    def numeric_list_before_compact_clock?(prefix, suffix)
+      prefix.match?(/\d\z/) && !prefix.match?(NUMERIC_QUALIFIER_TEMPORAL_ANCHOR_PATTERN) &&
+        !suffix.match?(/\A(?:#{COMPACT_TIME_CUE})/)
+    end
+
     def compact_clock_token_context_valid?(source, match, previous_token:)
       prefix = source[0...match.begin(0)].to_s.rstrip
-      suffix = source[match.end(0)...].to_s
+      suffix = source[match.end(0)...].to_s.lstrip
+      return false if prefix.end_with?('、', ',') && numeric_list_before_compact_clock?(prefix[0...-1].rstrip, suffix)
+      return false if suffix.match?(/\A#{COMPACT_AMOUNT_RANGE_END}/)
+      return false if suffix.match?(/\A(?:#{COMPACT_AMOUNT_UNIT}|年|年度|日|分|時間)(?:の|に|で|を|と|が|は)/)
       # Whitespace alone is not a clock cue: "1320 円" and "2026 年度"
       # must remain numeric content rather than times (or invalid clocks).
-      time_suffix = suffix.lstrip.match?(/\A(?:\z|[、。,;；・･]|に(?!ついて|関して|関する|関わる|よる|よって)|から|まで|頃|ごろ|開始|以降|以前|〜|~|-)/)
-      activity_suffix = suffix.match?(/\A[ \t]+(?:#{SCHEDULE_SYNTAX_ACTIVITY_PATTERN.source})/x)
-      return false unless time_suffix || activity_suffix
+      time_suffix = suffix.match?(/\A(?:\z|[、。,;；・･]|#{COMPACT_TIME_CUE})/)
+      return false unless time_suffix || suffix.match?(COMPACT_ACTIVITY_SUFFIX)
 
       return true if prefix.empty? || prefix.match?(/[、。,;；・･]\z/)
       return true if prefix.match?(NUMERIC_QUALIFIER_TEMPORAL_ANCHOR_PATTERN)
@@ -7198,6 +7282,7 @@ events = 8.times.map do |i|
     def valid_local_location?(location)
       normalized = normalize_japanese(location)
       return false if normalized.blank? || normalized.length < 2
+      return false if normalized.match?(/\A\d+\s*[人名]\z/)
       return false if normalized.match?(/\A(?:ま|で|に|へ|の|を|と|から|まで)+\z/)
       return false if normalized.match?(/(?:さん|くん|君|ちゃん)\z/)
 

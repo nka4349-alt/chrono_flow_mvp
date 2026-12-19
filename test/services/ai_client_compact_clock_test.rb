@@ -64,6 +64,116 @@ class AiClientCompactClockTest < ActiveSupport::TestCase
                            end_at: '2026-09-18T14:20:00+09:00')
   end
 
+  test 'adjacent compact clocks bind to activities and keep the named person' do
+    ['明日１３２０会議', '明日1320の会議', '明日1320で会議'].each do |message|
+      assert_single_schedule(message, start_at: '2026-09-18T13:20:00+09:00', end_at: '2026-09-18T14:20:00+09:00')
+    end
+    ['明日、1800桃果と会う', '明日1800に桃果と会う', '9/18 1800 桃果と会う'].each do |message|
+      response = assert_single_schedule(message, title: '桃果と会う',
+                                        start_at: '2026-09-18T18:00:00+09:00', end_at: '2026-09-18T19:00:00+09:00')
+      assert_equal ['桃果'], response.fetch(:recommendations).sole.dig('payload', 'participant_names')
+    end
+  end
+
+  test 'adjacent clocks apply to both a budget meeting and a training session' do
+    candidates = response_for('明日1800予算会議、1900トレーニング').fetch(:recommendations)
+    assert_equal %w[予算会議 トレーニング], candidates.map { |r| r.fetch('title') }
+    assert_equal %w[2026-09-18T18:00:00+09:00 2026-09-18T19:00:00+09:00], candidates.map { |r| r.fetch('start_at') }
+  end
+
+  test 'adjacent counts are neither times nor participant names' do
+    ['1800名の担当者と会う', '1800人の担当と会う'].each do |title|
+      response = assert_single_schedule("明日#{title}", title: title,
+                                        start_at: '2026-09-18T09:00:00+09:00', end_at: '2026-09-18T10:00:00+09:00')
+      payload = response.fetch(:recommendations).sole.fetch('payload')
+      assert_empty Array(payload['participant_names'])
+      assert_nil payload['contact_name']
+    end
+  end
+
+  test 'adjacent compact clocks keep separate times and participants' do
+    candidates = response_for('明日0900会議、1800桃果と会う').fetch(:recommendations)
+    assert_equal 2, candidates.size
+    first, second = candidates
+    [first, first.fetch('payload')].each do |event|
+      assert_event(event, title: '会議', start_at: '2026-09-18T09:00:00+09:00', end_at: '2026-09-18T10:00:00+09:00')
+    end
+    [second, second.fetch('payload')].each do |event|
+      assert_event(event, title: '桃果と会う', start_at: '2026-09-18T18:00:00+09:00', end_at: '2026-09-18T19:00:00+09:00')
+    end
+    assert_empty Array(first.dig('payload', 'participant_names'))
+    assert_equal ['桃果'], second.dig('payload', 'participant_names')
+  end
+
+  test 'adjacent invalid clocks and range endpoints do not generate partial candidates' do
+    ['明日2400会議', '明日0900会議、2360桃果と会う', '明日1800-2360会議', '明日18時から2500会議'].each do |message|
+      response = response_for(message)
+      assert_equal 'rails-local-time-validation-v1', response.fetch(:provider), message
+      assert_empty response.fetch(:recommendations)
+    end
+  end
+
+  test 'adjacent clock ranges exclude amounts and retain durations' do
+    client = Ai::Client.new(context: BASE_CONTEXT, user_message: '')
+    ['1800から1900円', '1800〜19000円', '1800-1900万円', '1800人の担当と会う', 'ID1800会議',
+     '1800名の担当者と会う', '1800から1900名の会議'].each do |text|
+      assert_empty client.send(:explicit_clock_scan, "明日#{text}").fetch(:tokens), text
+    end
+    assert_single_schedule('明日1800から1930会議', start_at: '2026-09-18T18:00:00+09:00', end_at: '2026-09-18T19:30:00+09:00')
+    assert_single_schedule('明日1800から30分会議', start_at: '2026-09-18T18:00:00+09:00', end_at: '2026-09-18T18:30:00+09:00')
+    assert_single_schedule('明日1800から1930本田さんと会う', title: '本田と会う',
+                           start_at: '2026-09-18T18:00:00+09:00', end_at: '2026-09-18T19:30:00+09:00')
+  end
+
+  test 'adjacent clocks do not reuse a previous time for an untimed purchase' do
+    ['1800円', '1800から1900円'].each do |amount|
+      response = response_for("明日0900会議、#{amount}の買い物を検討")
+      assert_equal 'rails-local-multi-explicit-clarification-v1', response.fetch(:provider)
+      assert_empty response.fetch(:recommendations)
+    end
+  end
+
+  test 'a headcount following から does not turn the start time into a numeric range' do
+    ['明日1800から2人で会議', '明日1800から3名で会議'].each do |message|
+      response = assert_single_schedule(message, title: message.split('から').last,
+                                        start_at: '2026-09-18T18:00:00+09:00', end_at: '2026-09-18T19:00:00+09:00')
+      payload = response.fetch(:recommendations).sole.fetch('payload')
+      assert_nil payload['location']
+      assert_empty Array(payload['participant_names'])
+    end
+    assert_single_schedule('明日1800から1件の会議', title: '1件の会議',
+                           start_at: '2026-09-18T18:00:00+09:00', end_at: '2026-09-18T19:00:00+09:00')
+  end
+
+  test 'a full Japanese date after a numbered title starts a second event' do
+    events = response_for('明日0900に資料案1、2026年9月25日18時に会議').fetch(:recommendations)
+    assert_equal %w[資料案1 会議], events.map { |r| r.fetch('title') }
+    assert_equal %w[2026-09-18T09:00:00+09:00 2026-09-25T18:00:00+09:00], events.map { |r| r.fetch('start_at') }
+  end
+
+  test 'adjacent compact clock after a numbered title still recognizes an explicit time cue' do
+    events = response_for('明日0900に資料案1、1800に桃果と会う').fetch(:recommendations)
+    assert_equal ['資料案1', '桃果と会う'], events.map { |r| r.fetch('title') }
+    assert_equal %w[2026-09-18T09:00:00+09:00 2026-09-18T18:00:00+09:00], events.map { |r| r.fetch('start_at') }
+    invalid = response_for('明日0900に資料案1、2360に桃果と会う')
+    assert_equal 'rails-local-time-validation-v1', invalid.fetch(:provider)
+    assert_empty invalid.fetch(:recommendations)
+  end
+
+  test 'adjacent clocks preserve participants in weekday suggestions' do
+    response = response_for('月曜0900会議、火曜1800桃果と会うの候補を作って')
+    assert_equal 'rails-local-weekday-multi-event-v1', response.fetch(:provider)
+    assert_equal ['会議', '桃果と会う'], response.fetch(:recommendations).map { |r| r.fetch('title') }
+    assert_equal ['桃果'], response.fetch(:recommendations).last.dig('payload', 'participant_names')
+  end
+
+  test 'adjacent compact numbers within titles remain literal' do
+    ['案900、1800、2700を比較', '資料1800、1900レビュー', '「資料、1800会議」を確認'].each do |title|
+      assert_single_schedule("明日1800に#{title}", title: title,
+                             start_at: '2026-09-18T18:00:00+09:00', end_at: '2026-09-18T19:00:00+09:00')
+    end
+  end
+
   test 'fullwidth compact clock digits retain the same requested times' do
     {
       '今日の２３００に会議' => ['2026-09-17T23:00:00+09:00', '2026-09-18T00:00:00+09:00'],

@@ -88,7 +88,11 @@ class SchedulingKnowledgeDocumentFoundationTest < ActiveSupport::TestCase
   end
 
   test 'ambiguous skipped invalid and unzoned dates cannot be guessed' do
-    assert_raises(ArgumentError) { normalize(source_timezone: 'America/Havana', valid_from: '2026-11-01') }
+    # Use a historical overlap. The November 2026 transition varies across tzdata releases.
+    havana = TZInfo::Timezone.get('America/Havana')
+    assert_equal 2, havana.periods_for_local(Time.utc(2025, 11, 2)).size
+    assert_raises(ArgumentError) { normalize(source_timezone: 'America/Havana', valid_from: '2025-11-02') }
+    assert_raises(ArgumentError) { normalize(source_timezone: 'America/Havana', valid_until: '2025-11-01') }
     assert_raises(ArgumentError) { normalize(source_timezone: 'Pacific/Apia', valid_from: '2011-12-30') }
     assert_raises(ArgumentError) { normalize(valid_from: '2026-02-30') }
     assert_raises(ArgumentError) { normalize(valid_from: '2026-02-30T10:00:00+09:00') }
