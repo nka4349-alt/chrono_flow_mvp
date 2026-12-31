@@ -87,6 +87,65 @@ class PushRemindersTest < ActionDispatch::IntegrationTest
     assert PushSubscription.valid_endpoint?('https://updates.push.services.mozilla.com/wpush/v2/a')
   end
 
+  test 'browser subscription JSON with unpadded keys and null expiration is accepted' do
+    keys = @subscription[:keys].transform_values { |key| key.delete_suffix('==').delete_suffix('=') }
+    assert_equal [87, 22], keys.values_at(:p256dh, :auth).map(&:bytesize)
+    %w[https://web.push.apple.com/opaque https://fcm.googleapis.com/fcm/send/opaque
+       https://fcm.googleapis.com/wp/opaque https://updates.push.services.mozilla.com/wpush/v2/opaque
+       https://wns2-test.notify.windows.com/w/?token=opaque].each do |endpoint|
+      data = { endpoint: endpoint, expirationTime: nil, keys: keys }
+      post URL, params: { subscription: data }, as: :json
+      assert_response :ok
+      assert_equal({ 'ok' => true }, response.parsed_body)
+      assert_equal keys.merge(endpoint: endpoint), @user.push_subscriptions.sole.credentials
+    end
+  end
+
+  test 'unusable browser endpoints have fixed reasons and leave an existing enrollment intact' do
+    subscribe
+    original = PushSubscription.sole
+    {
+      unsupported_provider: %w[https://push.example.invalid/opaque https://web.push.apple.com.example.invalid/opaque],
+      unsupported_path: %w[https://fcm.googleapis.com/other/opaque https://updates.push.services.mozilla.com/wrong],
+      invalid_endpoint: [nil, '', 'not a URL', 'http://web.push.apple.com/opaque',
+        'https://web.push.apple.com:1234/opaque', 'https://user@web.push.apple.com/opaque',
+        'https://web.push.apple.com/../opaque', 'https://web.push.apple.com/opaque#fragment']
+    }.each do |code, endpoints|
+      endpoints.each do |endpoint|
+        assert_registration_error code, @subscription.merge(endpoint: endpoint)
+        refute PushSubscription.valid_endpoint?(endpoint)
+      end
+    end
+    assert_equal original.id, PushSubscription.sole.id
+    assert_equal original.encrypted_subscription, original.reload.encrypted_subscription
+    get URL, as: :json
+    assert response.parsed_body['subscribed']
+  end
+
+  test 'malformed subscription and malformed browser keys are distinguished without exposing input' do
+    [nil, {}, 'invalid', [@subscription]].each do |data|
+      assert_registration_error :invalid_subscription, data
+    end
+    keys = @subscription[:keys]
+    [nil, {}, 'invalid', [keys], keys.except(:auth), keys.except(:p256dh),
+     keys.merge(auth: '!' * 22), keys.merge(p256dh: '!' * 87),
+     keys.merge(p256dh: WebPush.encode64("\x04" + "\x00" * 64))].each do |bad_keys|
+      assert_registration_error :invalid_keys, @subscription.merge(keys: bad_keys)
+    end
+    assert_empty PushSubscription.all
+  end
+
+  test 'device cap and inactive account have distinct reasons' do
+    PushSubscription::MAX_PER_USER.times do |i|
+      data = @subscription.merge(endpoint: @subscription[:endpoint] + i.to_s)
+      PushSubscription.register!(@user, data, previous_id: nil)
+    end
+    assert_registration_error :device_limit, @subscription
+    @user.update!(status: 'suspended')
+    assert_registration_error :inactive_account, @subscription
+    assert_equal PushSubscription::MAX_PER_USER, @user.push_subscriptions.count
+  end
+
   test 'a subscription cannot be silently moved to another user' do
     existing = PushSubscription.register!(@other, @subscription, previous_id: nil)
     post URL, params: { subscription: @subscription }, as: :json
@@ -260,6 +319,12 @@ class PushRemindersTest < ActionDispatch::IntegrationTest
   end
 
   private
+
+  def assert_registration_error(code, data)
+    post URL, params: { subscription: data }, as: :json
+    assert_response 422
+    assert_equal({ 'error' => 'この端末の通知設定を確認してください', 'code' => code.to_s }, response.parsed_body)
+  end
 
   def make_user
     User.create!(name: 'Test', email: "#{SecureRandom.hex(8)}@example.invalid", password: 'test-password')

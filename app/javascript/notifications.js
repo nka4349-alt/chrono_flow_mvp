@@ -38,13 +38,18 @@ function notificationText({ kind, payload }) {
   }
 }
 
-function notificationRow(row) {
+function notificationRow(row, receiptLabels) {
   const [title, summary] = notificationText(row);
   const li = element('li', '', row.read_at ? 'is-read' : 'is-unread');
   const content = element('div', '');
   content.append(element('strong', title));
   if (summary) content.append(element('span', summary));
   content.append(element('time', dateText(row.created_at)));
+  if (row.kind === 'event_reminder' && Number.isSafeInteger(row.id) && row.id > 0) {
+    const label = element('span', '');
+    receiptLabels.set('cf-' + row.id, label);
+    content.append(label);
+  }
   li.append(content);
   if (!row.read_at) {
     const read = element('button', '既読にする', 'cf-btn small');
@@ -74,6 +79,32 @@ function mountInbox(get, request, signal, onChange) {
   let newest = null;
   let busy = false;
   let toastTimer;
+  const receiptLabels = new Map();
+  let receiptVersion = 0;
+
+  function clearReceipts() {
+    receiptVersion++;
+    for (const label of receiptLabels.values()) label.textContent = '';
+  }
+
+  // Only a matching, still-present system notification is evidence on this device.
+  // Missing or dismissed notifications give no information about delivery.
+  async function checkReceipts() {
+    const version = receiptVersion;
+    const current = () => version === receiptVersion && panel.open && !signal.aborted && !document.hidden;
+    if (!current() || !receiptLabels.size) return;
+    try {
+      const registration = await window.navigator?.serviceWorker?.getRegistration?.('/');
+      if (!current() || !registration?.getNotifications) return;
+      const notifications = await registration.getNotifications();
+      if (!current() || !Array.isArray(notifications)) return;
+      for (const notice of notifications) {
+        if (notice?.title !== 'ChronoFlow' || notice.body !== '予定のリマインダーがあります') continue;
+        const label = receiptLabels.get(notice.tag);
+        if (label) label.textContent = 'この端末で受信を確認';
+      }
+    } catch { /* Device notification access is optional. */ }
+  }
 
   function dismissToast() {
     clearTimeout(toastTimer);
@@ -98,7 +129,8 @@ function mountInbox(get, request, signal, onChange) {
     if (JSON.stringify(items) === JSON.stringify(rows)) return;
     const selected = document.activeElement?.dataset.readId;
     items = rows;
-    list.replaceChildren(...rows.map(notificationRow));
+    receiptLabels.clear();
+    list.replaceChildren(...rows.map(row => notificationRow(row, receiptLabels)));
     if (selected && panel.open) {
       const readButtons = Array.from(list.querySelectorAll('button'));
       const next = readButtons.find(button => button.dataset.readId === selected) || readButtons[0];
@@ -132,12 +164,14 @@ function mountInbox(get, request, signal, onChange) {
     const rows = append ? [...items, ...page] : keepTail ? [...page, ...items.slice(overlap + 1)] : page;
     if (!keepTail) hasMore = data.has_more;
     render(rows, data.unread_count);
+    void checkReceipts();
     status.textContent = rows.length ? '' : 'まだ通知はありません。';
   }
 
   async function update({ append = false, readId, background = false } = {}) {
     if (busy || signal.aborted || (background && document.hidden)) return;
     busy = true;
+    clearReceipts();
     updateControls();
     if (!background && !items.length) status.textContent = '通知を読み込んでいます…';
     let marking = Boolean(readId);
@@ -189,6 +223,7 @@ function mountInbox(get, request, signal, onChange) {
   toast.addEventListener('click', open, { signal });
   close.addEventListener('click', () => panel.close(), { signal });
   panel.addEventListener('close', () => {
+    clearReceipts();
     bell.setAttribute('aria-expanded', 'false');
     onChange();
   }, { signal });

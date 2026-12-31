@@ -14,6 +14,55 @@ function matchesKey(subscription, key) {
   return previous.length === key.length && previous.every((byte, i) => byte === key[i]);
 }
 
+// Reject unusable browser subscriptions before retrying them. Rails always
+// enforces its own destination policy, including when dispatching a push.
+function destinationIssue(endpoint) {
+  if (typeof endpoint !== 'string' || !endpoint || endpoint.length > 4096) return 'invalid_endpoint';
+  let url;
+  try { url = new URL(endpoint); } catch { return 'invalid_endpoint'; }
+  if (url.protocol !== 'https:' || url.port || url.username || url.password || url.hash) return 'invalid_endpoint';
+  const { hostname, pathname } = url;
+  if (hostname === 'web.push.apple.com') return pathname.length > 1 ? null : 'unsupported_path';
+  if (hostname === 'fcm.googleapis.com') return /^\/(?:fcm\/send|wp)\/.+/.test(pathname) ? null : 'unsupported_path';
+  if (hostname === 'updates.push.services.mozilla.com') return /^\/wpush\/.+/.test(pathname) ? null : 'unsupported_path';
+  if (/^[a-z0-9-]+\.notify\.windows\.com$/.test(hostname)) return pathname.startsWith('/w/') ? null : 'unsupported_path';
+  return 'unsupported_provider';
+}
+
+function enrollmentError(code) {
+  return Object.assign(new Error(), { status: 422, code });
+}
+
+function subscriptionData(local) {
+  let data;
+  try { data = local.toJSON?.(); } catch { /* Native keys are sufficient. */ }
+  const endpoint = local.endpoint || data?.endpoint;
+  const issue = destinationIssue(endpoint);
+  if (issue) throw enrollmentError(issue);
+  function encode(name, length) {
+    try {
+      const native = local.getKey?.(name);
+      const text = data?.keys?.[name];
+      const bytes = native ? new Uint8Array(native) :
+        Uint8Array.from(atob(text.replace(/-/g, '+').replace(/_/g, '/')), c => c.charCodeAt(0));
+      if (bytes.length !== length || (name === 'p256dh' && bytes[0] !== 4)) throw new Error();
+      return btoa(String.fromCharCode(...bytes)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+    } catch { throw enrollmentError('invalid_keys'); }
+  }
+  return { endpoint, keys: { p256dh: encode('p256dh', 65), auth: encode('auth', 16) } };
+}
+
+async function waitForBrowser(operation) {
+  let timer;
+  try {
+    return await Promise.race([operation, new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error('browser_timeout')), 45_000);
+    })]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 function unsupportedReason() {
   const ios = /iPad|iPhone|iPod/.test(navigator.userAgent) ||
     (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
@@ -70,6 +119,19 @@ function bootPush() {
     stop.onclick = () => run(disable);
   }
 
+  function explainRejection(code) {
+    const hint = 'MacではSafariでChronoFlowを開いてください。アプリ内通知は引き続き利用できます。';
+    switch (code) {
+      case 'unsupported_provider': return display('このブラウザの通知配信サービスには対応していません。' + hint);
+      case 'unsupported_path': return display('このブラウザの通知配信先の形式には対応していません。' + hint);
+      case 'invalid_endpoint': return display('ブラウザの通知配信先が無効です。' + hint);
+      case 'invalid_keys': return display('このブラウザの通知用の鍵が無効です。' + hint);
+      case 'device_limit': return display('登録できる端末の上限に達しました。別の端末で通知をオフにしてください。', '再確認', check);
+      case 'inactive_account': return display('このアカウントでは端末への通知を有効にできません。');
+      default: return display('端末の登録を確認できません。ページを再読み込みしてください。', '再確認', check);
+    }
+  }
+
   async function run(task) {
     if (!current() || busy) return;
     busy = true;
@@ -83,7 +145,9 @@ function bootPush() {
         display('ログイン状態を確認できません。ページを再読み込みしてください。');
         stop.hidden = true;
       } else if (error?.status === 422) {
-        display('端末の登録を確認できません。ページを再読み込みし、登録台数やブラウザの設定を確認してください。', '再確認', check);
+        explainRejection(error.code);
+      } else if (error?.message === 'browser_timeout') {
+        display('時間内にブラウザから応答がありませんでした。通知の許可を確認するか、Safariなどで開いてください。', '再確認', check);
       } else if (error?.status === 409) {
         display('別のアカウントで登録済みです。元のアカウントで通知をオフにしたあと、もう一度お試しください。', '再確認', check);
       } else if (window.Notification?.permission === 'denied' && task === enable) {
@@ -111,9 +175,13 @@ function bootPush() {
     const timer = setTimeout(abort, 15000);
     try {
       const response = await fetch(settingsUrl, {
-        method, headers, body: subscription ? JSON.stringify({ subscription: subscription.toJSON() }) : undefined,
+        method, headers, body: subscription ? JSON.stringify({ subscription }) : undefined,
         signal: request.signal, mode: 'same-origin', credentials: 'same-origin', cache: 'no-store', redirect: 'error'
       });
+      if (response.status === 422) {
+        const data = await response.json().catch(() => null);
+        throw enrollmentError(data?.code);
+      }
       if (!response.ok) throw Object.assign(new Error(), { status: response.status });
       const data = await response.json();
       if (!current() || (method !== 'GET' && data?.ok !== true)) throw new Error();
@@ -150,7 +218,10 @@ function bootPush() {
       clearTimeout(timer);
     }
     if (!current()) return;
-    const local = await manager.getSubscription();
+    const local = await waitForBrowser(manager.getSubscription());
+    if (!current()) return;
+    // An earlier failed POST may have left the browser subscribed locally.
+    if (local && matchesKey(local, key)) subscriptionData(local);
     if (subscribed && local && matchesKey(local, key) && Notification.permission === 'granted') {
       display('オンです。予定の内容は通知に表示しません。');
     } else if (subscribed) {
@@ -165,20 +236,21 @@ function bootPush() {
   async function enable() {
     requireSession();
     const permission = Notification.permission === 'default' ?
-      await Notification.requestPermission() : Notification.permission;
+      await waitForBrowser(Notification.requestPermission()) : Notification.permission;
     if (!current()) return;
     if (permission === 'denied') return denied();
     if (permission !== 'granted') return display('通知は許可されませんでした。', 'もう一度試す', enable);
 
-    let local = await manager.getSubscription();
+    let local = await waitForBrowser(manager.getSubscription());
     requireSession();
     if (local && !matchesKey(local, key)) {
       if (!await local.unsubscribe() && await manager.getSubscription()) throw new Error();
       local = null;
     }
     requireSession();
-    local ||= await manager.subscribe({ userVisibleOnly: true, applicationServerKey: key });
-    await api('POST', local);
+    local ||= await waitForBrowser(manager.subscribe({ userVisibleOnly: true, applicationServerKey: key }));
+    requireSession();
+    await api('POST', subscriptionData(local));
     subscribed = true;
     display('オンです。予定の内容は通知に表示しません。');
   }

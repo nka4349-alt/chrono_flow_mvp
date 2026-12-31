@@ -123,6 +123,81 @@ test('Hash entry and push event open a single panel, including an empty inbox', 
   assert.equal(get('notifications').open, true);
 });
 
+const reminderPush = id => ({ tag: 'cf-' + id, title: 'ChronoFlow', body: '予定のリマインダーがあります' });
+const received = row => row.querySelectorAll('span').some(node => node.textContent === 'この端末で受信を確認');
+
+test('Open inbox matches only this account’s reminder rows against one device snapshot', async t => {
+  const { get, calls, finish } = setup(t);
+  let snapshots = 0;
+  let displayed = [
+    reminderPush(41), reminderPush(42), reminderPush(420), reminderPush(99),
+    { ...reminderPush(43), body: 'unrelated' }, { ...reminderPush(44), title: 'other' }
+  ];
+  window.navigator = { serviceWorker: { async getRegistration() {
+    return { async getNotifications() { snapshots++; return displayed; } };
+  } } };
+  const data = page([41, 42, 43, 44, 4]);
+  data.notifications[0].kind = 'message';
+  await finish(data);
+  assert.equal(snapshots, 0);
+  const list = get('notification-list');
+  get('notifications-open').click();
+  await finish(data);
+  assert.equal(snapshots, 1);
+  assert.deepEqual(list.children.map(received), [false, true, false, false, false]);
+  assert.equal(get('notification-badge').textContent, '5');
+  displayed = [];
+  get('notification-reload').click();
+  await finish(data);
+  assert.equal(snapshots, 2);
+  assert.equal(list.children.some(received), false);
+  assert.deepEqual(calls.map(call => call.path), Array(3).fill('/api/notifications?limit=20'));
+});
+
+test('A slow device check neither blocks refresh nor paints a stale receipt after refresh or close', async t => {
+  const { get, finish } = setup(t, { hash: '#notifications' });
+  const waiting = [];
+  window.navigator = { serviceWorker: { async getRegistration() {
+    return { getNotifications: () => new Promise(resolve => waiting.push(resolve)) };
+  } } };
+  const list = get('notification-list');
+  await finish(page([12]));
+  assert.equal(get('notification-reload').disabled, false);
+  get('notification-reload').click();
+  await finish(page([12]));
+  waiting[1]([]);
+  waiting[0]([reminderPush(12)]);
+  await settle();
+  assert.equal(list.children.some(received), false);
+  get('notification-reload').click();
+  await finish(page([12]));
+  get('notification-close').click();
+  waiting[2]([reminderPush(12)]);
+  await settle();
+  assert.equal(list.children.some(received), false);
+});
+
+test('Unsupported, failed or stale device lookups leave the inbox usable without claiming receipt', async t => {
+  const { get, finish } = setup(t, { hash: '#notifications' });
+  let registration = { getNotifications: async () => [reminderPush(6)] };
+  window.navigator = { serviceWorker: { getRegistration: async () => registration } };
+  await finish(page([6]));
+  const list = get('notification-list');
+  assert.equal(received(list.children[0]), true);
+  get('notification-close').click();
+  assert.equal(received(list.children[0]), false);
+  get('notifications-open').click();
+  registration = {};
+  await finish(page([6]));
+  assert.equal(received(list.children[0]), false);
+  registration = { async getNotifications() { throw new Error('unavailable'); } };
+  get('notification-reload').click();
+  await finish(page([6]));
+  assert.equal(received(list.children[0]), false);
+  assert.equal(get('notification-status').textContent, '');
+  assert.equal(get('notification-reload').disabled, false);
+});
+
 test('No background traffic while hidden, no stale updates across Turbo visits', async t => {
   const { get, calls, finish, root, api } = setup(t, { hidden: true });
   document.dispatchEvent(new Event('cf:refresh-notifications'));
