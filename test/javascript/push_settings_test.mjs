@@ -25,9 +25,11 @@ function page(options = {}) {
   const calls = [];
   const actions = [];
   const messages = [];
+  const details = [];
   const config = { configured: true, subscribed: false, public_key: encoded, ...options.config };
   const csrf = { content: 'synthetic-token' };
   const root = {
+    dataset: {},
     isConnected: true,
     replaceChildren(...nodes) { this.nodes = nodes; }
   };
@@ -36,7 +38,7 @@ function page(options = {}) {
     querySelector: () => csrf,
     getElementById: id => !options.noPanel && id === 'cf-push-settings' ? root : null,
     createElement: tag => ({ tag, setAttribute(name, value) { this[name] = value; } }),
-    dispatchEvent: event => messages.push(event.type)
+    dispatchEvent: event => { messages.push(event.type); details.push(event.detail); }
   };
   function mockSubscription(bytes) {
     return {
@@ -54,10 +56,12 @@ function page(options = {}) {
   }
   let local = options.local ? mockSubscription(options.local) : null;
   const registration = {
+    showNotification: options.showNotification,
     pushManager: {
       async getSubscription() { return local; },
       async subscribe(args) {
         actions.push('subscribe');
+        if (options.subscribe) await options.subscribe();
         assert.equal(args.userVisibleOnly, true);
         assert.deepEqual(Array.from(args.applicationServerKey), Array.from(key));
         local = mockSubscription(key);
@@ -100,15 +104,17 @@ function page(options = {}) {
   vm.runInNewContext(pageSource, {
     window, navigator, document, Notification, fetch, location: { origin }, atob, btoa, URL,
     AbortController, setTimeout: options.setTimer || setTimeout, clearTimeout,
-    CustomEvent: class { constructor(type) { this.type = type; } }
+    CustomEvent: class { constructor(type, options) { this.type = type; this.detail = options?.detail; } }
   });
   document.send('DOMContentLoaded');
   document.send('turbo:load');
   return {
-    document, window, calls, actions, messages, serviceWorker, root, csrf,
+    document, window, calls, actions, messages, details, serviceWorker, root, csrf,
     get text() { return root.nodes[1].textContent; },
     get button() { return root.nodes[2]; },
-    get stop() { return root.nodes[3]; }
+    get stop() { return root.nodes[3]; },
+    get deviceTest() { return root.nodes[4]; },
+    get deviceResult() { return root.nodes[5].textContent; }
   };
 }
 
@@ -188,6 +194,123 @@ test('declining and dismissing the system prompt keep the server unchanged', asy
     assert.match(ui.text, permission === 'denied' ? /ブロック/ : /許可されません/);
     assert.equal(ui.button.disabled, false);
   }
+});
+
+const ios = { userAgent: 'iPhone', standalone: true };
+const android = { userAgent: 'Mozilla/5.0 (Linux; Android 15) Chrome/140 Mobile' };
+const refused = () => { throw new DOMException('private details', 'NotAllowedError'); };
+
+test('granted iOS permission with a native refusal offers a direct tap retry and never pretends to be on', async () => {
+  let first = true;
+  const ui = page({ navigator: ios, subscribe() {
+    if (first) { first = false; refused(); }
+  } });
+  await flush();
+  await ui.button.onclick();
+  assert.match(ui.text, /許可済み.*登録.*ホーム画面/);
+  assert.doesNotMatch(ui.text, /private|オンです|接続/);
+  assert.match(ui.button.textContent, /登録を再試行/);
+  assert.equal(ui.root.dataset.pushActive, 'false');
+  assert.deepEqual(ui.actions, ['GET', 'register', 'prompt', 'subscribe']);
+  const retry = ui.button.onclick();
+  assert.deepEqual(ui.actions.slice(-2), ['subscribe', 'subscribe']);
+  await retry;
+  assert.deepEqual(ui.actions.slice(2), ['prompt', 'subscribe', 'subscribe', 'POST']);
+  assert.match(ui.text, /オンです.*バナー/);
+  assert.equal(ui.root.dataset.pushActive, 'true');
+});
+
+test('iOS retry cannot re-enroll after revocation and never auto-subscribes on reload', async () => {
+  const ui = page({ navigator: ios, permission: 'granted', subscribe: refused });
+  await flush();
+  assert.deepEqual(ui.actions, ['GET','register']);
+  const attempt = ui.button.onclick();
+  assert.equal(ui.actions.at(-1), 'subscribe');
+  await attempt;
+  ui.window.Notification.permission = 'denied';
+  await ui.button.onclick();
+  assert.match(ui.text, /ブロック/);
+  assert.deepEqual(ui.actions, ['GET', 'register', 'subscribe']);
+});
+
+test('Android FCM registration only suppresses duplicate reminder banners after POST succeeds', async () => {
+  for (const path of ['fcm/send/test', 'wp/example']) {
+    const json = { ...value, endpoint: 'https://fcm.googleapis.com/' + path };
+    let finish;
+    const ui = page({ navigator: android, json, response: method => method === 'POST'
+      ? new Promise(resolve => { finish = resolve; }) : 200 });
+    await flush();
+    const registering = ui.button.onclick();
+    await flush();
+    assert.equal(ui.root.dataset.pushActive, 'false');
+    finish(200);
+    await registering;
+    assert.equal(ui.root.dataset.pushActive, 'true');
+    assert.match(ui.text, /Android.*ポップアップ/);
+    assert.deepEqual(JSON.parse(ui.calls.at(-1).body).subscription, json);
+    await ui.stop.onclick();
+    assert.equal(ui.root.dataset.pushActive, 'false');
+  }
+});
+
+test('Android registration refusal, permission denial and unsupported providers give actionable guidance', async () => {
+  for (const options of [{permission: 'granted', subscribe: refused}, {permission: 'denied'},
+    {json: { ...value, endpoint: 'https://unrecognized.example/opaque' }}]) {
+    const ui = page({navigator: android, ...options});
+    await flush();
+    if (options.permission !== 'denied') await ui.button.onclick();
+    assert.match(ui.text, /Android/);
+    assert.doesNotMatch(ui.text, /Safari|private|opaque|オンです/);
+    assert.equal(ui.root.dataset.pushActive, 'false');
+    assert.ok(!ui.actions.includes('POST'));
+  }
+});
+
+test('a permitted device can test its OS popup separately without changing the subscription or inbox', async () => {
+  for (const navigator of [ios, android]) {
+    const shown = [];
+    const ui = page({ navigator, subscribe: navigator === ios ? refused : null,
+      showNotification: async (title, opts) => { shown.push({ title, ...opts }); } });
+    await flush();
+    assert.equal(ui.deviceTest.hidden, true);
+    await ui.button.onclick();
+    const before = ui.text;
+    assert.equal(ui.deviceTest.hidden, false);
+    const actions = ui.actions.slice();
+    const pending = ui.deviceTest.onclick();
+    assert.equal(shown.length, 1);
+    await ui.deviceTest.onclick();
+    await pending;
+    assert.deepEqual(shown, [{ title: 'ChronoFlow', tag: 'cf-device-preview', lang: 'ja',
+      icon: '/chronoflow-192.png', silent: false, renotify: true, body: 'この端末での通知の表示テストです' }]);
+    assert.match(ui.deviceResult, /端末内.*配信/);
+    assert.equal(ui.text, before);
+    assert.deepEqual(ui.actions, actions);
+    ui.window.Notification.permission = 'denied';
+    await ui.deviceTest.onclick();
+    assert.equal(shown.length, 1);
+    assert.equal(ui.deviceTest.hidden, true);
+    assert.equal(ui.root.dataset.pushActive, 'false');
+  }
+});
+
+test('device test failure is private and does not claim server receipt', async () => {
+  const ui = page({navigator: android, permission: 'granted', local: key, config: {subscribed: true},
+    showNotification: async () => { throw new Error('private'); }});
+  await flush();
+  await ui.deviceTest.onclick();
+  assert.match(ui.deviceResult, /確認してください/);
+  assert.doesNotMatch(ui.deviceResult, /private|受信しました/);
+  assert.deepEqual(ui.actions, ['GET', 'register']);
+  assert.equal(ui.root.dataset.pushActive, 'true');
+});
+
+test('restoring and tearing down a confirmed subscription updates banner deduplication', async () => {
+  const ui = page({navigator: android, permission: 'granted', local: key, config: {subscribed: true}});
+  await flush();
+  assert.equal(ui.root.dataset.pushActive, 'true');
+  ui.document.send('turbo:before-cache');
+  assert.equal(ui.root.dataset.pushActive, 'false');
 });
 
 test('rotated keys are replaced only after explicit user action', async () => {
@@ -310,15 +433,27 @@ test('only local worker messages can open or refresh notifications', async () =>
   assert.deepEqual(ui.messages, ['cf:open-notifications', 'cf:refresh-notifications']);
 });
 
-function worker(urls = [], focusFails = false) {
+test('only a trusted worker can identify an individual displayed reminder', async () => {
+  const ui = page();
+  await flush();
+  const source = { scriptURL: origin + '/chronoflow-sw.js' };
+  for (const tag of ['cf-25', 'cf-device-preview', 'cf-25 private', null]) {
+    ui.serviceWorker.send('message', { origin, source, data: { type: 'cf:refresh-notifications', tag } });
+  }
+  assert.equal(ui.details[0]?.tag, 'cf-25');
+  assert.ok(ui.details.slice(1).every(detail => !detail?.tag));
+});
+
+function worker(urls = [], focusFails = false, show = () => {}) {
   const shown = [], messages = [], opened = [], focused = [], closed = [];
+  const tags = [];
   const self = {
     ...listener(), location: { origin },
-    registration: { showNotification(title, options) { shown.push({ title, ...options }); } },
+    registration: { showNotification(title, options) { shown.push({ title, ...options }); return show(); } },
     clients: {
       async matchAll() {
         return urls.map(url => ({
-          url, postMessage(data) { messages.push([url, data.type]); },
+          url, postMessage(data) { messages.push([url, data.type]); tags.push(data.tag); },
           async focus() { if (focusFails) throw new Error(); focused.push(url); }
         }));
       },
@@ -332,8 +467,40 @@ function worker(urls = [], focusFails = false) {
     assert.ok(done);
     await done;
   }
-  return { shown, messages, opened, focused, closed, dispatch };
+  return { shown, messages, tags, opened, focused, closed, dispatch };
 }
+
+test('the worker confirms a displayed tag only after successful OS notification creation', async () => {
+  const home = origin + '/';
+  const payload = { json: () => ({ tag: 'cf-341' }) };
+  let finish;
+  const sw = worker([home], false, () => new Promise(resolve => { finish = resolve; }));
+  const pending = sw.dispatch('push', payload);
+  await flush();
+  assert.deepEqual(sw.tags, []);
+  finish();
+  await pending;
+  assert.deepEqual(sw.tags, ['cf-341']);
+  const failed = worker([home], false, async () => { throw new Error('popup failed'); });
+  await assert.rejects(failed.dispatch('push', payload), /popup failed/);
+  assert.deepEqual(failed.tags, []);
+});
+
+test('one popup and one fixed notification destination when all mobile windows are closed', async () => {
+  for (const apple of [false, true]) {
+    const tag = 'cf-314';
+    const notification = {title: 'ChronoFlow', tag, body: '予定のリマインダーがあります',
+      navigate: origin + '/#notifications', lang: 'ja', silent: false};
+    const sw = worker([]);
+    await sw.dispatch('push', {json: () => apple ? {tag, notification, web_push: 8030} : {tag}});
+    assert.equal(sw.shown.length, 1);
+    assert.equal(sw.shown[0].tag, tag);
+    assert.equal(sw.shown[0].silent, false);
+    assert.deepEqual(sw.opened, []);
+    await sw.dispatch('notificationclick', {});
+    assert.deepEqual(sw.opened, ['/#notifications']);
+  }
+});
 
 test('worker never displays an untrusted title, body or destination, even on empty or broken push', async () => {
   const home = origin + '/';
@@ -349,6 +516,7 @@ test('worker never displays an untrusted title, body or destination, even on emp
     assert.equal(n.title, 'ChronoFlow');
     assert.equal(n.body, '予定のリマインダーがあります');
     assert.equal(n.icon, '/chronoflow-192.png');
+    assert.equal(n.silent, false);
   }
   assert.deepEqual(sw.messages, Array(4).fill([home, 'cf:refresh-notifications']));
 });

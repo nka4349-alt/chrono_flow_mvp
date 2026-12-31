@@ -28,9 +28,8 @@ class PushDelivery < ApplicationRecord
     ttl = (expires_at(notice) - Time.current).floor
     return discard unless ttl.positive?
 
-    # Do not put event details, names, or URLs on the lock screen.
-    message = { title: 'ChronoFlow', body: '予定のリマインダーがあります', tag: "cf-#{notice.id}" }
     credentials = subscription.credentials
+    message = reminder_message(notice.id, credentials.fetch(:endpoint))
     # The claim transaction is over. Return the worker's connection while
     # waiting on the push service, without releasing any caller's transaction.
     pool = self.class.connection_pool
@@ -53,6 +52,20 @@ class PushDelivery < ApplicationRecord
   end
 
   private
+
+  def reminder_message(notice_id, endpoint)
+    # Keep the original fields for older workers. Never include event or account details.
+    message = { title: 'ChronoFlow', body: '予定のリマインダーがあります', tag: "cf-#{notice_id}" }
+    return message unless URI.parse(endpoint).host == 'web.push.apple.com'
+
+    # WebKit's declarative parser expects an absolute URL. Use only Render's
+    # service origin, never the VAPID contact address or a client-supplied URL.
+    origin = ENV['RENDER_EXTERNAL_URL'].to_s.delete_suffix('/')
+    return message unless origin.match?(%r{\Ahttps://[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.onrender\.com\z})
+
+    notification = message.merge(navigate: "#{origin}/#notifications", silent: false, lang: 'ja')
+    message.merge(web_push: 8030, notification: notification)
+  end
 
   def current_reminder?(notice)
     payload = notice.payload
