@@ -24,7 +24,7 @@ module Api
       shared_group_counts = {}
 
       if user_ids.any?
-        outgoing_requests = Notification.where(user_id: user_ids, kind: Notification.kinds[:friend_request], read_at: nil).to_a
+        outgoing_requests = Notification.pending_friend_requests.where(user_id: user_ids).to_a
         pending_sent_ids = outgoing_requests.filter_map do |notification|
           payload = notification.payload.to_h.stringify_keys
           next unless payload.fetch('status', 'pending').to_s == 'pending'
@@ -33,7 +33,7 @@ module Api
           notification.user_id.to_i
         end.uniq
 
-        incoming_requests = current_user.notifications.friend_request.where(read_at: nil).to_a
+        incoming_requests = current_user.notifications.pending_friend_requests.to_a
         pending_received_ids = incoming_requests.filter_map do |notification|
           payload = notification.payload.to_h.stringify_keys
           next unless payload.fetch('status', 'pending').to_s == 'pending'

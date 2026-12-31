@@ -16,8 +16,7 @@ module Api
 
     # GET /api/friend_requests
     def requests
-      requests = current_user.notifications.friend_request.where(read_at: nil).order(created_at: :desc).to_a
-      requests.select! { |notification| pending_friend_request?(notification) }
+      requests = current_user.notifications.pending_friend_requests.order(created_at: :desc)
 
       render json: {
         requests: requests.map { |notification| serialize_friend_request(notification) }
@@ -140,7 +139,7 @@ module Api
     end
 
     def pending_request_notification(from_user_id:, to_user_id:)
-      Notification.where(user_id: to_user_id, kind: Notification.kinds[:friend_request], read_at: nil)
+      Notification.pending_friend_requests.where(user_id: to_user_id)
                   .order(created_at: :desc)
                   .to_a
                   .find do |notification|
@@ -151,7 +150,7 @@ module Api
 
     def pending_friend_request?(notification)
       payload = notification.payload.to_h.stringify_keys
-      notification.read_at.nil? && payload.fetch('status', 'pending').to_s == 'pending'
+      payload.fetch('status', 'pending').to_s == 'pending'
     end
 
     def approve_friend_request!(notification)

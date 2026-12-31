@@ -62,3 +62,6 @@ end
 
 # Atomic shared replay protection for the canonical Specialist endpoint.
 gem "redis-client"
+
+# Standards-based VAPID and payload encryption for browser reminders.
+gem "web-push", "~> 3.1"

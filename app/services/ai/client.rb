@@ -1842,7 +1842,7 @@ module Ai
         assistant_message: "以下#{events.length}件の予定候補を作成しました。#{past_notice}",
         reason: '同じ文の中に複数の予定指定があったため、別々の予定候補に分解しました。',
         events: events,
-        literal_titles: multi_event_terminal_framing(clauses.last)&.dig(:direct_candidates),
+        literal_titles: true,
         provider: 'rails-local-multi-explicit-events-v1'
       )
     end
@@ -2331,18 +2331,20 @@ module Ai
       matches = matched_existing_events(text).first(6)
       return reminder_clarification_response('リマインダーを設定する予定を特定できませんでした。予定名または日時を指定してください。', matches.length) if matches.empty?
       return reminder_clarification_response("リマインダー候補が複数あります。どの予定か分かるように日時やタイトルを追加してください。\n#{matches.map { |event| "・#{format_event_for_message(event)}" }.join("\n")}", matches.length) if matches.length > 1
-      return reminder_clarification_response('会議の何分前に通知しますか？ 例: 10分前、30分前、1時間前', matches.length) unless explicit_reminder_offset_present?(normalized)
+      minutes_before = reminder_minutes_before(normalized)
+      return reminder_clarification_response('予定の何分前に通知しますか？ 例: 開始時、10分前、1時間前', matches.length) unless minutes_before
 
       target = matches.first
       attrs = target.to_h
       start_at = parse_context_time(attrs[:start_at] || attrs['start_at'])
       return reminder_clarification_response('対象予定の開始時刻を読み取れませんでした。予定を開いて確認してください。', 1) unless start_at
 
-      minutes_before = reminder_minutes_before(normalized)
       all_day = ActiveModel::Type::Boolean.new.cast(attrs[:all_day] || attrs['all_day'])
       base_time = all_day ? app_time_zone.local(start_at.year, start_at.month, start_at.day, 9, 0, 0) : start_at
       remind_at = base_time - minutes_before.minutes
       event_title = attrs[:title] || attrs['title'] || '予定'
+      base_label = all_day ? '当日9時' : '開始時'
+      timing = minutes_before.zero? ? base_label : "#{base_label}の#{minutes_before}分前"
 
       payload = {
         'event_action' => 'reminder',
@@ -2351,11 +2353,11 @@ module Ai
         'remind_at' => remind_at.iso8601,
         'target_title' => event_title,
         'title' => "#{event_title}のリマインダー",
-        'description' => "#{format_event_for_message(target)} の#{minutes_before}分前に通知します。"
+        'description' => "#{format_event_for_message(target)} の#{timing}に通知します。"
       }
 
       {
-        assistant_message: "#{format_event_for_message(target)} の#{minutes_before}分前にリマインダー候補を作成しました。実行前に確認してください。",
+        assistant_message: "#{format_event_for_message(target)} の#{timing}にリマインダー候補を作成しました。実行前に確認してください。",
         recommendations: [
           {
             'kind' => 'event_reminder',
@@ -2980,11 +2982,19 @@ module Ai
       literal_ranges = multi_event_literal_spans(source)
 
       masked_source = +''
+      clock_tokens = nil
       cursor = 0
       literal_ranges.each do |range|
         masked_source << source[cursor...range.begin].to_s
         literal = source[range]
         token = "__CF_LITERAL_#{literals.length}__"
+        # When masking a title adjacent to HHMM, preserve the clock boundary.
+        if literal.start_with?('「', '『', '"') && masked_source.match?(/(?<!\d)\d{4}\s*\z/)
+          clock_tokens ||= explicit_clock_scan(source, preserve_case: true)[:tokens]
+          masked_source << 'に' if clock_tokens.any? do |token|
+            token[:end_index] <= range.begin && source[token[:end_index]...range.begin].blank?
+          end
+        end
         literals << [token, literal]
         masked_source << token
         cursor = range.end
@@ -4094,17 +4104,42 @@ events = 8.times.map do |i|
                      normalize_japanese(text)
                    end
       normalized = normalize_validated_list_markers(normalized)
+      protected_ranges = nil
       normalized = normalized.gsub(
-        /((?:\d{1,2}[:：]\d{2}|\d{1,2}時(?!間)(?:\d{1,2}分?|半)?))\s*[・･]\s*(?=-?\d+(?:\.\d+)?\s*(?:時間\s*半|時間|分))/,
-        '\\1 '
-      )
-      normalized
-        .split(/(?:\r?\n|。|,|;|；|そして|それから)/)
+        /((?:\d{1,2}[:：]\d{2}|\d{1,2}時(?!間)(?:\d{1,2}分?|半)?))\s*[・･]\s*(?=-?\d+(?:\.\d+)?\s*(?:時間\s*半|時間|分))/
+      ) do |separator|
+        match = Regexp.last_match
+        protected_ranges ||= protected_text_spans(normalized)
+        text_range_protected?(protected_ranges, match.begin(0)...match.end(0)) ? separator : "#{match[1]} "
+      end
+      split_outside_literals(normalized, /\r?\n|。|,|;|；|そして|それから/)
         .flat_map { |clause| split_safe_period_event_clauses(clause) }
         .flat_map { |clause| split_japanese_comma_event_clauses(clause) }
         .flat_map { |clause| split_interpunct_event_clauses(clause) }
         .map(&:strip)
         .reject(&:blank?)
+    end
+
+    # Split only between balanced names. Keep delimiters when a later step
+    # needs to decide whether an unquoted comma or middle dot starts an event.
+    def split_outside_literals(source, pattern, keep_delimiter: false)
+      return [source] unless source.match?(pattern)
+
+      spans = protected_text_spans(source)
+      parts = []
+      cursor = 0
+      span_index = 0
+      source.scan(pattern) do |separator|
+        match = Regexp.last_match
+        position = match.begin(0)
+        span_index += 1 while spans[span_index] && spans[span_index].end <= position
+        next if spans[span_index]&.cover?(position)
+
+        parts << source[cursor...position]
+        parts << separator if keep_delimiter
+        cursor = match.end(0)
+      end
+      parts << source[cursor..]
     end
 
     def split_safe_period_event_clauses(text)
@@ -4976,7 +5011,7 @@ events = 8.times.map do |i|
     def split_japanese_comma_event_clauses(clause)
       return [clause] unless clause.include?('、')
 
-      fragments = clause.split(/(、)/, -1)
+      fragments = split_outside_literals(clause, /、/, keep_delimiter: true)
       segments = []
       current = fragments.shift.to_s
 
@@ -5032,7 +5067,7 @@ events = 8.times.map do |i|
       return [clause] unless clause.match?(/[・･]/)
       return [clause] if recurrence_request?(clause)
 
-      fragments = clause.split(/([・･])/, -1)
+      fragments = split_outside_literals(clause, /[・･]/, keep_delimiter: true)
       segments = []
       current = fragments.shift.to_s
 
@@ -5089,7 +5124,7 @@ events = 8.times.map do |i|
 
     def first_local_date_from_text(text)
       now = context_now
-      normalized = normalize_japanese(text)
+      normalized = outside_quoted_names(normalize_japanese(text))
       if (date = relative_day_count_date(normalized, now))
         return date
       end
@@ -5578,6 +5613,9 @@ events = 8.times.map do |i|
     end
 
     def clean_activity_title(value)
+      title = normalize_japanese_preserve_case(value).strip
+      return title if title.start_with?('「', '『', '"') && protected_text_spans(title) == [0...title.length]
+
       # A declared literal name may itself end in request-like words. Preserve it
       # consistently in both the visible card and its nested event payload.
       unless defined?(@literal_activity_title)
@@ -5586,11 +5624,11 @@ events = 8.times.map do |i|
         @literal_activity_title = nil
         @literal_activity_title = quoted_activity_title(@user_message)
       end
-      if @literal_activity_title.present? && normalize_japanese(value) == normalize_japanese(@literal_activity_title)
-        return @literal_activity_title
+      if @literal_activity_title.present?
+        return @literal_activity_title if title.casecmp?(@literal_activity_title)
+        return title if title.start_with?("#{@literal_activity_title}(")
       end
 
-      title = normalize_japanese_preserve_case(value).strip
       title = title.gsub(/(終日|一日中|1日中|丸一日|まる一日|全日|all\s*day)(?:で|に|の)?/i, '')
       title = title.gsub(/\A[\s、。,.，．・:：;；]+/, '')
       title = title.gsub(/\A(?:時|じ|分|間|半)(?:に|から|で)?/, '')
@@ -5897,19 +5935,27 @@ events = 8.times.map do |i|
       true
     end
 
+    # Literal names can contain scheduling words. Preserve character positions
+    # for the clock and range scanners, and leave parenthesized timing intact.
+    def outside_quoted_names(text)
+      return text unless text.match?(/[「『"]/)
+
+      source = text.dup
+      scan_text_delimiters(text, ignored_closing_byte_indexes: {})[:spans].each do |span|
+        literal = text[span]
+        next unless literal.start_with?('「', '『', '"') && PROTECTED_TEXT_DELIMITER_PAIRS[literal[0]] == literal[-1]
+
+        # Keep the quote boundary itself as a cue in e.g. 1320「資料」.
+        source[(span.begin + 1)...(span.end - 1)] = ' ' * (span.size - 2) if span.size >= 2
+      end
+      source
+    end
+
     def reminder_request?(text)
       source = normalize_japanese(text)
       return false unless source.match?(REMINDER_KEYWORD)
 
-      # A quoted event name can contain a reminder phrase. Keep any real request outside it.
-      if source.match?(/[「『"]/)
-        scan_text_delimiters(source, ignored_closing_byte_indexes: {})[:spans].reverse_each do |span|
-          literal = source[span]
-          next unless literal.start_with?('「', '『', '"') && PROTECTED_TEXT_DELIMITER_PAIRS[literal[0]] == literal[-1]
-
-          source[span] = ' '
-        end
-      end
+      source = outside_quoted_names(source)
       source.split(/[。\r\n、,;；]/).any? do |fragment|
         fragment.match?(REMINDER_KEYWORD) &&
           !negative_operation_control_fragment?(fragment.strip)
@@ -5926,11 +5972,21 @@ events = 8.times.map do |i|
 
     def reminder_minutes_before(text)
       normalized = normalize_japanese(text)
-      return Regexp.last_match[:value].to_i * 60 if normalized.match(/(?<value>\d{1,2})\s*時間前/)
-      return Regexp.last_match[:value].to_i if normalized.match(/(?<value>\d{1,3})\s*分前/)
-      return 60 if normalized.match?(/1時間前|一時間前/)
-      return 15 if normalized.match?(/少し前/)
-      30
+      offsets = normalized.scan(/
+        (?<![\d.−-])(?:\d{1,2}\s*時間(?:半|\s*\d{1,2}\s*分)?|\d{1,3}\s*分|一時間|少し|1日)\s*前
+        | 開始時(?:に|点|刻に) | 開始と同時
+      /x)
+      return unless offsets.one?
+
+      value = offsets.first.delete(" \t　")
+      return 0 if value.start_with?('開始')
+      return 15 if value == '少し前'
+      return 60 if value == '一時間前'
+      return 1440 if value == '1日前'
+      return value.to_i unless value.include?('時間')
+
+      minutes = value.include?('半') ? 30 : value.split('時間').last.to_i
+      value.to_i * 60 + minutes if minutes < 60
     end
 
     def reminder_clarification_response(message, matched_count)
@@ -6132,13 +6188,6 @@ events = 8.times.map do |i|
       return nil unless match
 
       "-#{match[:value]}#{match[:unit]}前"
-    end
-
-    def explicit_reminder_offset_present?(text)
-      normalized = normalize_japanese(text)
-      normalized.match?(/(?<![-−])\d{1,3}\s*分前/) ||
-        normalized.match?(/(?<![-−])\d{1,2}\s*時間前/) ||
-        normalized.match?(/一時間前|少し前/)
     end
 
     def explicit_date_weekday_mismatch(text)
@@ -6494,6 +6543,7 @@ events = 8.times.map do |i|
     end
 
     def invalid_duration_match(text)
+      text = outside_quoted_names(text)
       clock_scan = explicit_clock_scan(text)
       normalized = text_outside_clock_matches(
         clock_scan[:source],
@@ -6507,6 +6557,8 @@ events = 8.times.map do |i|
       # A route's zero-minute arrival buffer is not a zero-length event.
       # Negative durations were rejected above; actual event/travel durations stay.
       normalized = routes_api_without_arrival_buffer(normalized) if routes_api_request?(text)
+      # A zero-minute reminder offset is the start instant of a nonzero event.
+      normalized = normalized.gsub(/(?<![\d.])0+\s*(?:分|時間)\s*前/, ' ') if reminder_request?(text)
 
       patterns = [
         /(?:から|〜|~)\s*0+(?:\.0+)?\s*(?:分|時間)?(?![\d:：時])/,
@@ -6611,7 +6663,7 @@ events = 8.times.map do |i|
       return false if suffix.match?(/\A(?:#{COMPACT_AMOUNT_UNIT}|年|年度|日|分|時間)(?:の|に|で|を|と|が|は)/)
       # Whitespace alone is not a clock cue: "1320 円" and "2026 年度"
       # must remain numeric content rather than times (or invalid clocks).
-      time_suffix = suffix.match?(/\A(?:\z|[、。,;；・･]|#{COMPACT_TIME_CUE})/)
+      time_suffix = suffix.match?(/\A(?:\z|[、。,;；・･「『"]|#{COMPACT_TIME_CUE})/)
       return false unless time_suffix || suffix.match?(COMPACT_ACTIVITY_SUFFIX)
 
       return true if prefix.empty? || prefix.match?(/[、。,;；・･]\z/)
@@ -6837,7 +6889,7 @@ events = 8.times.map do |i|
     end
 
     def parse_local_schedule_timing(text, default_duration:)
-      clock_scan = explicit_clock_scan(text)
+      clock_scan = explicit_clock_scan(outside_quoted_names(text))
       normalized = clock_scan[:source]
       clock_matches = explicit_time_matches(normalized, scan: clock_scan)
       explicit_range = explicit_time_range_matches(normalized, scan: clock_scan).first
@@ -7462,7 +7514,7 @@ events = 8.times.map do |i|
     end
 
     def explicit_all_day_request?(text)
-      normalize_japanese(text).match?(/終日|一日中|1日中|丸一日|まる一日|全日|all\s*day/i)
+      outside_quoted_names(normalize_japanese(text)).match?(/終日|一日中|1日中|丸一日|まる一日|全日|all\s*day/i)
     end
 
     def default_start_minute_for_text(text, title)

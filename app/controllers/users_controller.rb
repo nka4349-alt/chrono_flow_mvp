@@ -11,6 +11,8 @@ class UsersController < ApplicationController
     @user = User.new(user_params)
 
     if @user.save
+      detach_push_subscription
+      reset_session
       session[:user_id] = @user.id
       redirect_to root_path, notice: 'ユーザーを作成しました'
     else

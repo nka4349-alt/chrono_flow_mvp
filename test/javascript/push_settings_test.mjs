@@ -1,0 +1,377 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { readFileSync } from 'node:fs';
+import vm from 'node:vm';
+
+const read = path => readFileSync(new URL('../../' + path, import.meta.url));
+const pageSource = read('app/javascript/push_settings.js').toString();
+const workerSource = read('public/chronoflow-sw.js').toString();
+const origin = 'https://chrono.example';
+const key = Uint8Array.from({ length: 65 }, (_, i) => i === 0 ? 4 : 247);
+const encoded = Buffer.from(key).toString('base64url');
+const value = { endpoint: 'https://push.example/mock', keys: { auth: 'fixture', p256dh: 'mock' } };
+const flush = () => new Promise(resolve => setImmediate(resolve));
+
+function listener() {
+  const entries = {};
+  return {
+    addEventListener(type, fn) { entries[type] = fn; },
+    send(type, event) { return entries[type]?.(event); }
+  };
+}
+
+function page(options = {}) {
+  const calls = [];
+  const actions = [];
+  const messages = [];
+  const config = { configured: true, subscribed: false, public_key: encoded, ...options.config };
+  const csrf = { content: 'synthetic-token' };
+  const root = {
+    isConnected: true,
+    replaceChildren(...nodes) { this.nodes = nodes; }
+  };
+  const document = {
+    ...listener(), readyState: 'loading',
+    querySelector: () => csrf,
+    getElementById: id => !options.noPanel && id === 'cf-push-settings' ? root : null,
+    createElement: tag => ({ tag, setAttribute(name, value) { this[name] = value; } }),
+    dispatchEvent: event => messages.push(event.type)
+  };
+  function mockSubscription(bytes) {
+    return {
+      options: { applicationServerKey: bytes.buffer },
+      toJSON: () => value,
+      async unsubscribe() {
+        actions.push('unsubscribe');
+        if (options.failUnsubscribe) return false;
+        local = null;
+        return true;
+      }
+    };
+  }
+  let local = options.local ? mockSubscription(options.local) : null;
+  const registration = {
+    pushManager: {
+      async getSubscription() { return local; },
+      async subscribe(args) {
+        actions.push('subscribe');
+        assert.equal(args.userVisibleOnly, true);
+        assert.deepEqual(Array.from(args.applicationServerKey), Array.from(key));
+        local = mockSubscription(key);
+        return local;
+      }
+    }
+  };
+  const serviceWorker = {
+    ...listener(), ready: Promise.resolve(registration),
+    async register(url, args) {
+      actions.push('register');
+      assert.equal(url, '/chronoflow-sw.js');
+      assert.equal(args.scope, '/');
+      return registration;
+    },
+    async getRegistration() { return registration; }
+  };
+  const navigator = { serviceWorker, userAgent: 'Mock', ...options.navigator };
+  const Notification = {
+    permission: options.permission || 'default',
+    async requestPermission() {
+      actions.push('prompt');
+      this.permission = options.ask ? await options.ask() : 'granted';
+      return this.permission;
+    }
+  };
+  const window = {
+    ...listener(), PushManager: {}, isSecureContext: true, Notification,
+    matchMedia: () => ({ matches: false }), ...options.window
+  };
+  async function fetch(url, init) {
+    calls.push({ url, ...init });
+    const { method } = init;
+    actions.push(method);
+    const status = options.response ? await options.response(method) : 200;
+    if (status === 200 && method !== 'GET') config.subscribed = method === 'POST';
+    return { ok: status === 200, status, json: async () => (method === 'GET' ? config : { ok: true }) };
+  }
+  vm.runInNewContext(pageSource, {
+    window, navigator, document, Notification, fetch, location: { origin }, atob,
+    AbortController, setTimeout, clearTimeout,
+    CustomEvent: class { constructor(type) { this.type = type; } }
+  });
+  document.send('DOMContentLoaded');
+  document.send('turbo:load');
+  return {
+    document, window, calls, actions, messages, serviceWorker, root, csrf,
+    get text() { return root.nodes[1].textContent; },
+    get button() { return root.nodes[2]; },
+    get stop() { return root.nodes[3]; }
+  };
+}
+
+test('the panel is optional and inactive without a signed-in home view', async () => {
+  const ui = page({ noPanel: true });
+  await flush();
+  assert.deepEqual(ui.actions, []);
+});
+
+test('one boot, permission only on click, no duplicate submit, then server-first unsubscribe', async () => {
+  const ui = page();
+  await flush();
+  assert.deepEqual(ui.actions, ['GET', 'register']);
+  assert.match(ui.button.textContent, /オンにする/);
+  assert.equal(ui.stop.hidden, true);
+  const pending = ui.button.onclick();
+  assert.equal(ui.button.disabled, true);
+  assert.equal(ui.actions.at(-1), 'prompt');
+  await ui.button.onclick();
+  await pending;
+  assert.deepEqual(ui.actions, ['GET', 'register', 'prompt', 'subscribe', 'POST']);
+  assert.match(ui.text, /オンです/);
+  assert.equal(ui.button.hidden, true);
+  assert.equal(ui.stop.hidden, false);
+  assert.deepEqual(JSON.parse(ui.calls[1].body), { subscription: value });
+  await ui.stop.onclick();
+  assert.deepEqual(ui.actions.slice(-4), ['DELETE', 'unsubscribe', 'GET', 'register']);
+  assert.equal(ui.calls[2].body, undefined);
+  assert.match(ui.text, /オフです/);
+  for (const call of ui.calls) {
+    assert.equal(call.url, '/api/push_subscription');
+    assert.equal(call.credentials, 'same-origin');
+    assert.equal(call.mode, 'same-origin');
+    assert.equal(call.cache, 'no-store');
+    assert.equal(call.redirect, 'error');
+    if (call.method !== 'GET') assert.equal(call.headers['X-CSRF-Token'], 'synthetic-token');
+  }
+});
+
+test('iOS tab, unsupported API and non-secure context give guidance without a prompt', async () => {
+  for (const [options, pattern] of [
+    [{ navigator: { userAgent: 'iPhone' } }, /ホーム画面に追加/],
+    [{ navigator: { platform: 'MacIntel', maxTouchPoints: 5 } }, /ホーム画面に追加/],
+    [{ window: { PushManager: undefined } }, /利用できません/],
+    [{ window: { isSecureContext: false } }, /HTTPS/]
+  ]) {
+    const ui = page(options);
+    await flush();
+    assert.match(ui.text, pattern);
+    assert.deepEqual(ui.actions, []);
+    assert.equal(ui.button.hidden, true);
+  }
+  const installed = page({ navigator: { userAgent: 'iPhone', standalone: true } });
+  await flush();
+  assert.match(installed.text, /オフです/);
+});
+
+test('unconfigured, malformed key and denied states never launch registration', async () => {
+  for (const [options, pattern] of [
+    [{ config: { configured: false, public_key: null } }, /未設定/],
+    [{ config: { public_key: 'not-a-key' } }, /再試行/],
+    [{ permission: 'denied' }, /ブロック/]
+  ]) {
+    const ui = page(options);
+    await flush();
+    assert.match(ui.text, pattern);
+    assert.deepEqual(ui.actions, ['GET']);
+  }
+});
+
+test('declining and dismissing the system prompt keep the server unchanged', async () => {
+  for (const permission of ['denied', 'default']) {
+    const ui = page({ ask: async () => permission });
+    await flush();
+    await ui.button.onclick();
+    assert.deepEqual(ui.actions, ['GET', 'register', 'prompt']);
+    assert.match(ui.text, permission === 'denied' ? /ブロック/ : /許可されません/);
+    assert.equal(ui.button.disabled, false);
+  }
+});
+
+test('rotated keys are replaced only after explicit user action', async () => {
+  const ui = page({ config: { subscribed: true }, permission: 'granted', local: new Uint8Array(65) });
+  await flush();
+  assert.deepEqual(ui.actions, ['GET', 'register']);
+  assert.match(ui.button.textContent, /更新/);
+  await ui.button.onclick();
+  assert.deepEqual(ui.actions.slice(2), ['unsubscribe', 'subscribe', 'POST']);
+  assert.match(ui.text, /オンです/);
+});
+
+test('a previously enrolled browser does not automatically bind a different session', async () => {
+  const ui = page({ permission: 'granted', local: key, response: method => method === 'POST' ? 409 : 200 });
+  await flush();
+  assert.match(ui.text, /以前の登録/);
+  assert.doesNotMatch(ui.text, /オフです/);
+  assert.deepEqual(ui.actions, ['GET', 'register']);
+  await ui.button.onclick();
+  assert.deepEqual(ui.actions, ['GET', 'register', 'POST']);
+  assert.match(ui.text, /元のアカウント/);
+});
+
+test('failed DELETE keeps local subscription and offers retry; failed POST can reuse local state', async () => {
+  const ui = page({ permission: 'granted', local: key, config: { subscribed: true },
+    response: method => method === 'DELETE' ? 500 : 200 });
+  await flush();
+  await ui.stop.onclick();
+  assert.deepEqual(ui.actions, ['GET', 'register', 'DELETE']);
+  assert.equal(ui.stop.hidden, false);
+  assert.match(ui.button.textContent, /再試行/);
+  await ui.button.onclick();
+  assert.match(ui.text, /オンです/);
+
+  let outage = true;
+  const other = page({ response: method => method === 'POST' && outage ? 503 : 200 });
+  await flush();
+  await other.button.onclick();
+  assert.match(other.text, /再試行/);
+  outage = false;
+  await other.button.onclick();
+  await other.button.onclick();
+  assert.match(other.text, /オンです/);
+  assert.equal(other.actions.filter(x => x === 'subscribe').length, 1);
+});
+
+test('cleanup remains available when delivery is unconfigured or blocked by the user', async () => {
+  for (const options of [{ configured: false, permission: 'granted' }, { configured: true, permission: 'denied' }]) {
+    const ui = page({ permission: options.permission, local: key, config: { subscribed: true, configured: options.configured } });
+    await flush();
+    assert.equal(ui.stop.hidden, false);
+    await ui.stop.onclick();
+    assert.deepEqual(ui.actions, ['GET', 'DELETE', 'unsubscribe', 'GET']);
+    assert.equal(ui.stop.hidden, true);
+  }
+});
+
+test('partial removal distinguishes server state from browser cleanup failure', async () => {
+  const ui = page({ permission: 'granted', local: key, failUnsubscribe: true, config: { subscribed: true } });
+  await flush();
+  await ui.stop.onclick();
+  assert.deepEqual(ui.actions, ['GET', 'register', 'DELETE', 'unsubscribe']);
+  assert.match(ui.text, /配信を停止.*解除に失敗/);
+  assert.equal(ui.stop.hidden, true);
+});
+
+test('expired sessions and changed CSRF tokens cannot start a new browser subscription', async () => {
+  const ui = page({ response: () => 401 });
+  await flush();
+  assert.match(ui.text, /ログイン/);
+  assert.equal(ui.button.hidden, true);
+  const other = page();
+  await flush();
+  other.csrf.content = 'different-token';
+  await other.button.onclick();
+  assert.deepEqual(other.actions, ['GET', 'register']);
+  assert.match(other.text, /ログイン/);
+});
+
+test('a session change during permission approval prevents local registration and POST', async () => {
+  let complete;
+  const ui = page({ ask: () => new Promise(resolve => { complete = resolve; }) });
+  await flush();
+  const operation = ui.button.onclick();
+  ui.csrf.content = 'new-session';
+  complete('granted');
+  await operation;
+  assert.deepEqual(ui.actions, ['GET', 'register', 'prompt']);
+  assert.match(ui.text, /ログイン/);
+});
+
+test('Turbo teardown aborts stale requests and drops permission results from a prior page', async () => {
+  let complete;
+  const pending = page({ response: () => new Promise(resolve => { complete = resolve; }) });
+  pending.document.send('turbo:before-cache');
+  assert.equal(pending.calls[0].signal.aborted, true);
+  complete(200);
+  await flush();
+  assert.deepEqual(pending.actions, ['GET']);
+  assert.deepEqual(pending.root.nodes, []);
+  const ui = page({ ask: () => new Promise(resolve => { complete = resolve; }) });
+  await flush();
+  const operation = ui.button.onclick();
+  ui.document.send('turbo:before-render');
+  complete('granted');
+  await operation;
+  assert.deepEqual(ui.actions, ['GET', 'register', 'prompt']);
+  assert.deepEqual(ui.root.nodes, []);
+});
+
+test('only local worker messages can open or refresh notifications', async () => {
+  const ui = page();
+  await flush();
+  const trusted = { origin, source: { scriptURL: origin + '/chronoflow-sw.js' } };
+  for (const type of ['cf:open-notifications', 'cf:refresh-notifications', 'unknown']) {
+    ui.serviceWorker.send('message', { ...trusted, data: { type } });
+    ui.serviceWorker.send('message', { ...trusted, origin: 'https://other.example', data: { type } });
+    ui.serviceWorker.send('message', { ...trusted, source: {}, data: { type } });
+  }
+  assert.deepEqual(ui.messages, ['cf:open-notifications', 'cf:refresh-notifications']);
+});
+
+function worker(urls = [], focusFails = false) {
+  const shown = [], messages = [], opened = [], focused = [], closed = [];
+  const self = {
+    ...listener(), location: { origin },
+    registration: { showNotification(title, options) { shown.push({ title, ...options }); } },
+    clients: {
+      async matchAll() {
+        return urls.map(url => ({
+          url, postMessage(data) { messages.push([url, data.type]); },
+          async focus() { if (focusFails) throw new Error(); focused.push(url); }
+        }));
+      },
+      openWindow(url) { opened.push(url); }
+    }
+  };
+  vm.runInNewContext(workerSource, { self, URL });
+  async function dispatch(type, data) {
+    let done;
+    self.send(type, { data, notification: { close() { closed.push(true); }, data }, waitUntil(p) { done = p; } });
+    assert.ok(done);
+    await done;
+  }
+  return { shown, messages, opened, focused, closed, dispatch };
+}
+
+test('worker never displays an untrusted title, body or destination, even on empty or broken push', async () => {
+  const home = origin + '/';
+  const sw = worker([origin + '/login', home, 'https://other.example/']);
+  await sw.dispatch('push', { json: () => ({ title: 'private', body: 'private', icon: '/unknown', tag: 'cf-42' }) });
+  await sw.dispatch('push', { json: () => ({ tag: 'unsafe contents' }) });
+  await sw.dispatch('push', { json() { throw new Error(); } });
+  await sw.dispatch('push');
+  assert.equal(sw.shown.length, 4);
+  assert.equal(sw.shown[0].tag, 'cf-42');
+  assert.ok(sw.shown.slice(1).every(n => !('tag' in n)));
+  for (const n of sw.shown) {
+    assert.equal(n.title, 'ChronoFlow');
+    assert.equal(n.body, '予定のリマインダーがあります');
+    assert.equal(n.icon, '/chronoflow-192.png');
+  }
+  assert.deepEqual(sw.messages, Array(4).fill([home, 'cf:refresh-notifications']));
+});
+
+test('click focuses only the home window or opens a fixed notifications fragment', async () => {
+  const home = origin + '/?view=day';
+  const target = { url: 'https://other.example/' };
+  const sw = worker([origin + '/admin', 'https://other.example/', home]);
+  await sw.dispatch('notificationclick', target);
+  assert.deepEqual(sw.closed, [true]);
+  assert.deepEqual(sw.focused, [home]);
+  assert.deepEqual(sw.messages, [[home, 'cf:open-notifications']]);
+  assert.deepEqual(sw.opened, []);
+  for (const other of [worker([]), worker([origin + '/login']), worker([home], true)]) {
+    await other.dispatch('notificationclick', target);
+    assert.deepEqual(other.opened, ['/#notifications']);
+  }
+});
+
+test('manifest uses a standalone home and points to matching PNGs', () => {
+  const manifest = JSON.parse(read('public/manifest.webmanifest').toString());
+  assert.equal(manifest.start_url, '/');
+  assert.equal(manifest.display, 'standalone');
+  assert.deepEqual(manifest.icons.map(i => i.sizes), ['192x192', '512x512']);
+  for (const icon of manifest.icons) {
+    const file = read('public' + icon.src);
+    assert.equal(file.toString('ascii', 1, 4), 'PNG');
+    assert.equal(file.readUInt32BE(16) + 'x' + file.readUInt32BE(20), icon.sizes);
+  }
+});

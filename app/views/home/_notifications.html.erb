@@ -1,0 +1,21 @@
+<div class="cf-notification-announcement" role="status">
+  <button id="cf-notification-toast" type="button" aria-haspopup="dialog" aria-controls="cf-notifications" hidden></button>
+</div>
+
+<dialog id="cf-notifications" aria-labelledby="cf-notification-title">
+  <header>
+    <h2 id="cf-notification-title">通知</h2>
+    <span id="cf-notification-count"></span>
+    <button id="cf-notification-close" class="cf-btn small" type="button" aria-label="通知を閉じる" autofocus>×</button>
+  </header>
+  <div class="cf-notification-body">
+    <div id="cf-push-settings"></div>
+    <div class="cf-notification-actions">
+      <button id="cf-notification-reload" class="cf-btn small" type="button">更新</button>
+      <button id="cf-notification-all" class="cf-btn small" type="button" disabled>すべて既読にする</button>
+    </div>
+    <p id="cf-notification-status" role="status"></p>
+    <ul id="cf-notification-list" aria-label="通知一覧"></ul>
+    <button id="cf-notification-more" class="cf-btn small" type="button" hidden>さらに読み込む</button>
+  </div>
+</dialog>

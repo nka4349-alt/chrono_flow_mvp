@@ -74,6 +74,10 @@ module Api
         reminder: serialize_reminder(reminder),
         memory: serialize_memory(memory)
       }
+    rescue Ai::DraftConflictGuard::Duplicate => e
+      json_error(e.message, status: :conflict, extra: { ok: false, code: 'duplicate' })
+    rescue Ai::DraftConflictGuard::Overlap => e
+      json_error(e.message, status: :conflict, extra: { ok: false, code: 'conflict', confirmation_token: e.token })
     rescue ActiveRecord::RecordInvalid => e
       json_error(e.record.errors.full_messages.join(', '), status: :unprocessable_entity)
     rescue StandardError => e
@@ -223,6 +227,9 @@ module Api
 
       raise ActiveRecord::RecordInvalid, source_event if attrs.empty?
 
+      if attrs.key?(:start_at) || attrs.key?(:end_at)
+        validate_range!(attrs.fetch(:start_at, source_event.start_at), attrs.fetch(:end_at, source_event.end_at))
+      end
       source_event.update!(attrs)
       source_event
     end
@@ -235,25 +242,15 @@ module Api
     end
 
     def apply_event_reminder_from_recommendation!
-      payload = (@recommendation.payload || {}).to_h.stringify_keys
-      raise 'EventReminder is not available' unless defined?(EventReminder)
-
-      source_event = visible_source_event!(payload['source_event_id'] || @recommendation.source_event_id)
-      remind_at = parse_time(payload['remind_at'])
-      minutes_before = payload['minutes_before'].to_i
-      minutes_before = 30 if minutes_before <= 0
-      remind_at ||= source_event.start_at - minutes_before.minutes
-
-      EventReminder.find_or_initialize_by(user: current_user, event: source_event, remind_at: remind_at).tap do |reminder|
-        reminder.minutes_before = minutes_before
-        reminder.status = :pending if reminder.respond_to?(:status=) && reminder.status.blank?
-        reminder.payload = (reminder.payload || {}).merge(
-          'source' => 'ai_recommendation',
-          'ai_recommendation_id' => @recommendation.id,
-          'event_title' => source_event.title
-        )
-        reminder.save!
+      payload = @recommendation.payload.to_h.with_indifferent_access
+      source_event = Event.find(payload[:source_event_id] || @recommendation.source_event_id)
+      unless source_event.created_by_id == current_user.id || source_event.event_participants.exists?(user_id: current_user.id)
+        raise EventReminder::InvalidSchedule, 'この予定に通知を設定する権限がありません。'
       end
+      EventReminder.schedule!(user: current_user, event: source_event, options: payload,
+        source: 'ai_recommendation', metadata: { 'ai_recommendation_id' => @recommendation.id, 'event_title' => source_event.title })
+    rescue ActiveRecord::RecordNotFound
+      raise EventReminder::InvalidSchedule, '通知を設定する予定が見つかりません。'
     end
 
     def apply_memory_save_from_recommendation!
@@ -339,37 +336,40 @@ module Api
 
     def build_events_from_recommendation!
       payload = (@recommendation.payload || {}).to_h.stringify_keys
-      raw_events = Array(payload['events']).select { |value| value.respond_to?(:to_h) }
+      events = if payload.key?('events')
+                 build_bundle(payload)
+               elsif @recommendation.group_event_copy? && @recommendation.source_event.present?
+                 [duplicate_event(@recommendation.source_event)]
+               else
+                 [event_from_payload(payload)]
+               end
+      events.each { |event| validate_range!(event.start_at, event.end_at) }
+      Ai::DraftConflictGuard.new(user: current_user, recommendation: @recommendation)
+        .check!(events, confirmation_token: params[:confirmation_token])
 
-      return [build_event_from_recommendation!] if raw_events.empty?
-
-      raw_events.map do |raw_event|
-        event_payload = payload.merge(raw_event.to_h.stringify_keys)
-        event = event_from_payload(event_payload)
+      events.each do |event|
         event.created_by = current_user
         event.save!
-
         EventParticipant.find_or_create_by!(event_id: event.id, user_id: current_user.id) do |participant|
           participant.source = :copied
         end
-
-        event
       end
     end
 
-    def build_event_from_recommendation!
-      event = if @recommendation.group_event_copy? && @recommendation.source_event.present?
-                duplicate_event(@recommendation.source_event)
-              else
-                event_from_payload(@recommendation.payload.to_h.stringify_keys)
-              end
+    def validate_range!(start_at, end_at)
+      raise '終了時刻は開始時刻より後にしてください。' unless start_at && end_at && start_at < end_at
+    end
 
-      event.created_by = current_user
-      event.save!
-      EventParticipant.find_or_create_by!(event_id: event.id, user_id: current_user.id) do |participant|
-        participant.source = :copied
+    def build_bundle(payload)
+      entries = payload['events']
+      raise '候補の内訳を確認できません。もう一度相談してください。' unless entries.is_a?(Array) && entries.any?
+
+      entries.map do |entry|
+        unless entry.is_a?(Hash) && entry.key?('start_at') && entry.key?('end_at')
+          raise '候補の各予定に開始・終了時刻を指定してください。'
+        end
+        event_from_payload(payload.merge(entry))
       end
-      event
     end
 
     def duplicate_event(source)
@@ -387,8 +387,8 @@ module Api
     end
 
     def event_from_payload(payload)
-      start_at = parse_time(payload['start_at']) || @recommendation.start_at
-      end_at = parse_time(payload['end_at']) || @recommendation.end_at
+      start_at = payload.key?('start_at') ? parse_time(payload['start_at']) : @recommendation.start_at
+      end_at = payload.key?('end_at') ? parse_time(payload['end_at']) : @recommendation.end_at
       raw_all_day = if payload.key?('all_day')
                       payload['all_day']
                     elsif payload.key?('allDay')
@@ -399,7 +399,7 @@ module Api
       all_day = normalize_recommendation_all_day(raw_all_day, start_at, end_at)
 
       Event.new(
-        title: clean_recommendation_title(payload['title'].presence || @recommendation.title),
+        title: payload['title'].presence || @recommendation.title,
         description: payload['description'].presence || @recommendation.description,
         start_at: start_at,
         end_at: end_at,
@@ -453,13 +453,11 @@ module Api
     def serialize_recommendation(recommendation)
       all_day = normalize_recommendation_all_day(recommendation.all_day, recommendation.start_at, recommendation.end_at)
       payload = TravelRouting::RecommendationGuard.public_payload((recommendation.payload || {}).to_h.stringify_keys)
-      payload['title'] = clean_recommendation_title(payload['title']) if payload['title'].present?
       payload['all_day'] = all_day
       payload['allDay'] = all_day
       if payload['events'].is_a?(Array)
         payload['events'] = payload['events'].map do |event_payload|
           event_hash = event_payload.respond_to?(:to_h) ? event_payload.to_h.stringify_keys : {}
-          event_hash['title'] = clean_recommendation_title(event_hash['title']) if event_hash['title'].present?
           raw_all_day = event_hash.key?('all_day') ? event_hash['all_day'] : event_hash['allDay']
           event_hash['all_day'] = normalize_recommendation_all_day(raw_all_day, parse_time(event_hash['start_at']), parse_time(event_hash['end_at']))
           event_hash['allDay'] = event_hash['all_day']
@@ -471,7 +469,7 @@ module Api
         id: recommendation.id,
         kind: recommendation.kind,
         status: recommendation.status,
-        title: clean_recommendation_title(recommendation.title),
+        title: recommendation.title,
         description: recommendation.description,
         reason: recommendation.reason,
         start_at: recommendation.start_at&.iso8601,

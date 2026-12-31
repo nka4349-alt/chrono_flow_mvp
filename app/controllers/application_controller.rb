@@ -7,6 +7,11 @@ class ApplicationController < ActionController::Base
 
   private
 
+  def detach_push_subscription
+    id = session.delete(:push_subscription_id)
+    current_user.push_subscriptions.where(id: id).delete_all if id && current_user
+  end
+
   def current_user
     return @current_user if defined?(@current_user)
     @current_user = User.find_by(id: session[:user_id])
