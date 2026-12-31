@@ -9,7 +9,8 @@ const workerSource = read('public/chronoflow-sw.js').toString();
 const origin = 'https://chrono.example';
 const key = Uint8Array.from({ length: 65 }, (_, i) => i === 0 ? 4 : 247);
 const encoded = Buffer.from(key).toString('base64url');
-const value = { endpoint: 'https://push.example/mock', keys: { auth: 'fixture', p256dh: 'mock' } };
+const value = { endpoint: 'https://web.push.apple.com/fixture',
+  keys: { auth: Buffer.alloc(16, 1).toString('base64url'), p256dh: encoded } };
 const flush = () => new Promise(resolve => setImmediate(resolve));
 
 function listener() {
@@ -40,7 +41,9 @@ function page(options = {}) {
   function mockSubscription(bytes) {
     return {
       options: { applicationServerKey: bytes.buffer },
-      toJSON: () => value,
+      toJSON: () => options.json || value,
+      endpoint: (options.json || value).endpoint,
+      getKey: options.getKey,
       async unsubscribe() {
         actions.push('unsubscribe');
         if (options.failUnsubscribe) return false;
@@ -91,11 +94,12 @@ function page(options = {}) {
     actions.push(method);
     const status = options.response ? await options.response(method) : 200;
     if (status === 200 && method !== 'GET') config.subscribed = method === 'POST';
-    return { ok: status === 200, status, json: async () => (method === 'GET' ? config : { ok: true }) };
+    return { ok: status === 200, status, json: async () => (method === 'GET' ? config : status === 422 ?
+      { code: options.code, error: 'private response' } : { ok: true }) };
   }
   vm.runInNewContext(pageSource, {
-    window, navigator, document, Notification, fetch, location: { origin }, atob,
-    AbortController, setTimeout, clearTimeout,
+    window, navigator, document, Notification, fetch, location: { origin }, atob, btoa, URL,
+    AbortController, setTimeout: options.setTimer || setTimeout, clearTimeout,
     CustomEvent: class { constructor(type) { this.type = type; } }
   });
   document.send('DOMContentLoaded');
@@ -374,4 +378,82 @@ test('manifest uses a standalone home and points to matching PNGs', () => {
     assert.equal(file.toString('ascii', 1, 4), 'PNG');
     assert.equal(file.readUInt32BE(16) + 'x' + file.readUInt32BE(20), icon.sizes);
   }
+});
+
+test('unusable local push destinations are explained before enrolment or repeated POST', async () => {
+  for (const [endpoint, message] of [
+    ['https://unknown.example/secret', /配信サービス/],
+    ['https://fcm.googleapis.com/unrecognized/secret', /配信先の形式/],
+    ['http://web.push.apple.com/secret', /配信先が無効/],
+    ['', /配信先が無効/]
+  ]) {
+    for (const local of [key, null]) {
+      const ui = page({ json: { ...value, endpoint }, permission: 'granted', local });
+      await flush();
+      if (!local) await ui.button.onclick();
+      assert.match(ui.text, message);
+      assert.match(ui.text, /Safari/);
+      assert.doesNotMatch(ui.text, /secret|オンです/);
+      assert.equal(ui.button.hidden, true);
+      assert.ok(!ui.actions.includes('POST'));
+      assert.ok(!ui.actions.includes('unsubscribe'));
+    }
+  }
+});
+
+test('supported endpoints keep the exact destination and omit expirationTime', async () => {
+  for (const endpoint of ['https://fcm.googleapis.com/fcm/send/test','https://fcm.googleapis.com/wp/abc',
+    'https://updates.push.services.mozilla.com/wpush/v2/a','https://x.notify.windows.com/w/id?wns=1',
+    'https://wns2-test.notify.windows.com/w/?token=opaque',
+    'https://web.push.apple.com/abc']) {
+    const ui = page({json: { ...value, expirationTime: null, endpoint }});
+    await flush();
+    await ui.button.onclick();
+    assert.match(ui.text, /オンです/);
+    assert.deepEqual(JSON.parse(ui.calls[1].body).subscription, { ...value, endpoint });
+  }
+});
+
+test('broken browser JSON keys recover from native bytes, missing keys cannot be posted', async () => {
+  const json = {endpoint: value.endpoint, keys: {auth: 'mock'}};
+  const ui = page({json, getKey: name => Uint8Array.from(Buffer.from(value.keys[name], 'base64url')).buffer});
+  await flush();
+  await ui.button.onclick();
+  assert.deepEqual(JSON.parse(ui.calls[1].body), { subscription: value });
+  const bad = page({json, getKey: () => null});
+  await flush();
+  await bad.button.onclick();
+  assert.match(bad.text, /通知用の鍵/);
+  assert.ok(!bad.actions.includes('POST'));
+});
+
+test('rejections show only approved messages and never detach existing devices', async () => {
+  for (const [code, hint] of [
+    ['device_limit', /上限/], ['inactive_account', /アカウント/], ['invalid_keys', /通知用の鍵/],
+    ['unsupported_provider', /配信サービス/], ['unsupported_path', /配信先の形式/],
+    ['invalid_endpoint', /配信先が無効/], ['<private>', /確認できません/]
+  ]) {
+    const ui = page({code, response: m => m === 'POST' ? 422 : 200});
+    await flush();
+    await ui.button.onclick();
+    assert.match(ui.text, hint);
+    assert.doesNotMatch(ui.text, /private|オンです/);
+    assert.deepEqual(ui.actions, ['GET','register','prompt','subscribe','POST']);
+  }
+});
+
+test('an unanswered permission prompt stops waiting without a late enrolment', async () => {
+  let expire, complete;
+  const ui = page({ ask: () => new Promise(resolve => { complete = resolve; }),
+    setTimer: (fn, ms) => { if (ms > 15000) expire = fn; return 0; } });
+  await flush();
+  const attempt = ui.button.onclick();
+  assert.equal(typeof expire, 'function');
+  expire();
+  await attempt;
+  assert.match(ui.text, /時間内/);
+  assert.equal(ui.button.disabled, false);
+  complete('granted');
+  await flush();
+  assert.deepEqual(ui.actions, ['GET', 'register', 'prompt']);
 });
