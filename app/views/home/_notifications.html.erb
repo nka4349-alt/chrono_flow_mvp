@@ -1,5 +1,19 @@
-<div class="cf-notification-announcement" role="status">
-  <button id="cf-notification-toast" type="button" aria-haspopup="dialog" aria-controls="cf-notifications" hidden></button>
+<div class="cf-notification-announcement" id="cf-notification-banner" aria-live="polite" aria-atomic="true" hidden>
+  <button id="cf-notification-toast" type="button" aria-haspopup="dialog" aria-controls="cf-notifications" title="通知一覧を開く">
+    <img src="/chronoflow-192.png" alt="" width="44" height="44">
+    <span class="cf-banner-copy">
+      <span class="cf-banner-heading">
+        <strong>ChronoFlow</strong>
+        <time id="cf-notification-banner-time"></time>
+      </span>
+      <span id="cf-notification-banner-message"></span>
+    </span>
+  </button>
+  <button id="cf-notification-dismiss" type="button" aria-label="バナーを閉じる">
+    <svg width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
+      <path d="M5 5l10 10M15 5 5 15" />
+    </svg>
+  </button>
 </div>
 
 <dialog id="cf-notifications" aria-labelledby="cf-notification-title">
@@ -10,6 +24,13 @@
   </header>
   <div class="cf-notification-body">
     <div id="cf-push-settings"></div>
+    <div class="cf-banner-preview">
+      <div>
+        <strong>アプリ内バナー</strong>
+        <p id="cf-notification-preview-help">アプリの表示中に画面上部に出ます。表示例で端末への通知は送りません。</p>
+      </div>
+      <button id="cf-notification-preview" class="cf-btn small" type="button" aria-describedby="cf-notification-preview-help">表示を試す</button>
+    </div>
     <div class="cf-notification-actions">
       <button id="cf-notification-reload" class="cf-btn small" type="button">更新</button>
       <button id="cf-notification-all" class="cf-btn small" type="button" disabled>すべて既読にする</button>

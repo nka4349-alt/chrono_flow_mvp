@@ -4,7 +4,7 @@ require 'test_helper'
 
 class PushRemindersTest < ActionDispatch::IntegrationTest
   URL = '/api/push_subscription'
-  VAPID_VARS = %w[WEB_PUSH_PUBLIC_KEY WEB_PUSH_PRIVATE_KEY WEB_PUSH_SUBJECT].freeze
+  PUSH_ENV = %w[WEB_PUSH_PUBLIC_KEY WEB_PUSH_PRIVATE_KEY WEB_PUSH_SUBJECT RENDER_EXTERNAL_URL].freeze
 
   class FakeTransport
     attr_reader :requests
@@ -21,7 +21,7 @@ class PushRemindersTest < ActionDispatch::IntegrationTest
   end
 
   setup do
-    @previous = ENV.to_h.slice(*VAPID_VARS)
+    @previous = ENV.to_h.slice(*PUSH_ENV)
     key = WebPush.generate_key
     ENV.update('WEB_PUSH_PUBLIC_KEY' => key.public_key, 'WEB_PUSH_PRIVATE_KEY' => key.private_key,
       'WEB_PUSH_SUBJECT' => 'mailto:synthetic@example.invalid')
@@ -37,7 +37,7 @@ class PushRemindersTest < ActionDispatch::IntegrationTest
   end
 
   teardown do
-    VAPID_VARS.each { |name| ENV[name] = @previous[name] }
+    PUSH_ENV.each { |name| ENV[name] = @previous[name] }
   end
 
   test 'unconfigured push stays off while due in-app reminders work without opening a page' do
@@ -171,10 +171,50 @@ class PushRemindersTest < ActionDispatch::IntegrationTest
     assert_equal 600, request[:ttl]
     assert_empty PushDelivery.all
     # Exercise the installed gem's actual encryption + VAPID signing offline.
-    wire = WebPush::Request.new(message: request[:message], subscription: @subscription, vapid: request[:vapid])
+    wire = WebPush::Request.new(message: request[:message], subscription: @subscription, vapid: request[:vapid],
+      urgency: request.fetch(:urgency), ttl: request.fetch(:ttl))
+    assert_equal 'high', wire.headers.fetch('Urgency')
     assert wire.headers.fetch('Authorization').start_with?('vapid ')
     assert_equal 'aes128gcm', wire.headers.fetch('Content-Encoding')
     refute_includes wire.body.b, request[:message].b
+  end
+
+  test 'only Apple receives a declarative fallback and both platforms keep the same private-safe reminder' do
+    ENV['RENDER_EXTERNAL_URL'] = 'https://cf-example.onrender.com/'
+    ENV['WEB_PUSH_SUBJECT'] = 'https://contact.example.invalid/private'
+    subscribe
+    apple = @subscription.merge(endpoint: "https://web.push.apple.com/#{SecureRandom.hex}")
+    PushSubscription.register!(@user, apple, previous_id: nil)
+    create_reminder
+    travel_to @at - 10.minutes
+    assert_equal 2, dispatch[:sent]
+    by_endpoint = @transport.requests.index_by { |req| req[:endpoint] }
+    legacy = { 'title' => 'ChronoFlow', 'body' => '予定のリマインダーがあります', 'tag' => "cf-#{Notification.sole.id}" }
+    assert_equal legacy, JSON.parse(by_endpoint.fetch(@subscription[:endpoint])[:message])
+    notification = legacy.merge('navigate' => 'https://cf-example.onrender.com/#notifications',
+      'silent' => false, 'lang' => 'ja')
+    request = by_endpoint.fetch(apple[:endpoint])
+    assert_equal legacy.merge('web_push' => 8030, 'notification' => notification), JSON.parse(request[:message])
+    wire = WebPush::Request.new(message: request[:message], subscription: apple, vapid: request[:vapid])
+    assert_equal 'aes128gcm', wire.headers.fetch('Content-Encoding')
+    refute_includes wire.body.b, request[:message].b
+  end
+
+  test 'Apple keeps the original worker payload unless the service has a safe Render origin' do
+    ENV['WEB_PUSH_SUBJECT'] = 'https://contact.example.invalid/privacy'
+    @subscription[:endpoint] = "https://web.push.apple.com/#{SecureRandom.hex}"
+    subscribe
+    [nil, '', 'not a URL', 'http://cf-example.onrender.com', 'https://cf-example.onrender.com:8000',
+     'https://cf-example.onrender.com@other.onrender.com', 'https://cf-example.onrender.com.example.invalid',
+     'https://cf-example.onrender.com/other', 'https://cf-example.onrender.com/?token=test',
+     'https://cf-example.onrender.com/#fragment'].each_with_index do |origin, index|
+      ENV['RENDER_EXTERNAL_URL'] = origin
+      @user.event_reminders.create!(event: @event, minutes_before: 20 - index, remind_at: @at - (20 - index).minutes)
+      travel_to @at - (20 - index).minutes
+      assert_equal 1, dispatch[:sent]
+      assert_equal({ 'title' => 'ChronoFlow', 'body' => '予定のリマインダーがあります',
+        'tag' => "cf-#{Notification.last.id}" }, JSON.parse(@transport.requests.last[:message]))
+    end
   end
 
   test 'foreground polling can enqueue a push and a lease prevents parallel claims' do

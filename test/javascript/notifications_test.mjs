@@ -94,7 +94,7 @@ for (const width of [390, 1280]) {
     assert.equal(bell.disabled, false);
     assert.equal(get('notification-badge').textContent, '99+');
     assert.match(bell['aria-label'], /120件/);
-    assert.equal(get('notification-toast').hidden, true);
+    assert.equal(get('notification-banner').hidden, true);
     bell.click();
     assert.equal(get('notifications').open, true);
     assert.equal(bell['aria-expanded'], 'true');
@@ -206,10 +206,12 @@ test('No background traffic while hidden, no stale updates across Turbo visits',
   document.dispatchEvent(new Event('visibilitychange'));
   await finish(page([8]));
   document.dispatchEvent(new Event('cf:refresh-notifications'));
-  await finish(page([9, 8]));
+  const latest = page([9, 8]);
+  latest.notifications[0].kind = 'message';
+  await finish(latest);
   const toast = get('notification-toast');
-  assert.equal(toast.hidden, false);
-  assert.doesNotMatch(toast.textContent, /テスト/);
+  assert.equal(get('notification-banner').hidden, false);
+  assert.doesNotMatch(get('notification-banner-message').textContent, /テスト/);
   toast.click();
   assert.equal(get('notifications').open, true);
   document.dispatchEvent(new Event('turbo:before-cache'));
@@ -221,6 +223,236 @@ test('No background traffic while hidden, no stale updates across Turbo visits',
   await finish(page([10]));
   document.dispatchEvent(new Event('cf:refresh-notifications'));
   assert.equal(calls.length, 5);
+});
+
+test('Banner preview closes the dialog without sending, changing permissions or marking read', async t => {
+  const { get, calls, finish } = setup(t, { hash: '#notifications' });
+  await finish(page([10]));
+  assert.match(markup, /src="\/chronoflow-192.png"/);
+  assert.match(markup, /表示を試す/);
+  assert.match(styles, /prefers-reduced-motion/);
+  assert.match(styles, /safe-area-inset-top/);
+  get('notification-preview').click();
+  assert.equal(get('notifications').open, false);
+  assert.equal(get('notification-banner').hidden, false);
+  assert.match(get('notification-banner-message').textContent, /表示例/);
+  assert.match(get('notification-banner-time').textContent, /^\d\d:\d\d$/);
+  assert.equal(get('notification-badge').textContent, '1');
+  assert.equal(calls.length, 1);
+  get('notification-dismiss').click();
+  assert.equal(get('notification-banner').hidden, true);
+  assert.equal(calls.length, 1);
+  get('notifications-open').click();
+  await finish(page([10]));
+  get('notification-preview').click();
+  get('notification-toast').click();
+  assert.equal(get('notifications').open, true);
+  assert.equal(get('notification-banner').hidden, true);
+  assert.equal(calls.length, 3);
+  assert.ok(calls.every(call => !call.options.method));
+});
+
+test('A fresh foreground reminder shows one privacy-safe banner, never the initial list or old rows', async t => {
+  t.mock.timers.enable({ apis: ['setInterval', 'setTimeout'] });
+  const { get, finish } = setup(t);
+  const banner = get('notification-banner');
+  const message = get('notification-banner-message');
+  await finish(page([17]));
+  assert.equal(banner.hidden, true);
+  t.mock.timers.tick(30_000);
+  await finish(page([19, 18, 17]));
+  assert.equal(banner.hidden, false);
+  assert.equal(message.textContent, '予定のリマインダーがあります');
+  assert.equal(get('notification-badge').textContent, '3');
+  t.mock.timers.tick(8_000);
+  assert.equal(banner.hidden, true);
+  t.mock.timers.tick(22_000);
+  await finish(page([19, 18, 17]));
+  assert.equal(banner.hidden, true);
+  t.mock.timers.tick(30_000);
+  await finish(page([20], 0));
+  assert.equal(banner.hidden, true);
+  t.mock.timers.tick(30_000);
+  await finish(page([21]));
+  assert.equal(banner.hidden, false);
+  document.hidden = true;
+  document.dispatchEvent(new Event('visibilitychange'));
+  assert.equal(banner.hidden, true);
+  document.hidden = false;
+  document.dispatchEvent(new Event('visibilitychange'));
+  await finish(page([22]));
+  assert.equal(banner.hidden, true);
+});
+
+const pushRefresh = tag => document.dispatchEvent(new CustomEvent('cf:refresh-notifications', { detail: { tag } }));
+
+test('Only the matching worker receipt suppresses a reminder, without hiding other notifications', async t => {
+  t.mock.timers.enable({ apis: ['setInterval', 'setTimeout'] });
+  const { get, finish } = setup(t);
+  await finish(page());
+  pushRefresh('cf-12');
+  await finish(page([12]));
+  assert.equal(get('notification-banner').hidden, true);
+  pushRefresh('cf-12');
+  await finish(page([13]));
+  assert.equal(get('notification-banner').hidden, false);
+  pushRefresh('cf-12');
+  await finish(page([13]));
+  assert.equal(get('notification-banner').hidden, false);
+  pushRefresh('cf-13');
+  await finish(page([13]));
+  assert.equal(get('notification-banner').hidden, true);
+  get('push-settings').dataset.pushActive = 'true';
+  t.mock.timers.tick(30_000);
+  const mixed = page([15, 14]);
+  mixed.notifications[1].kind = 'friend_request';
+  mixed.notifications[1].payload.from_user_name = 'Private';
+  await finish(mixed);
+  assert.equal(get('notification-banner').hidden, false);
+  assert.equal(get('notification-banner-message').textContent, '新しい通知があります');
+  get('notification-dismiss').click();
+  assert.equal(get('notification-badge').textContent, '2');
+});
+
+test('An active subscription is not proof of delivery; only an exact device receipt counts', async t => {
+  t.mock.timers.enable({ apis: ['setInterval', 'setTimeout'] });
+  const { get, finish } = setup(t);
+  get('push-settings').dataset.pushActive = 'true';
+  let notices = [reminderPush(41)];
+  window.navigator = { serviceWorker: { getRegistration: async () => ({
+    getNotifications: async () => notices
+  }) } };
+  await finish(page());
+  pushRefresh();
+  await finish(page([41]));
+  t.mock.timers.tick(2000);
+  await settle();
+  assert.equal(get('notification-banner').hidden, true);
+  notices = [reminderPush(43), { ...reminderPush(42), title: 'Other' },
+    { ...reminderPush(42), body: 'Other' }, reminderPush(420)];
+  pushRefresh('cf-43');
+  await finish(page([43, 42, 41]));
+  assert.equal(get('notification-banner').hidden, true);
+  t.mock.timers.tick(2000);
+  await settle();
+  assert.equal(get('notification-banner').hidden, false);
+  assert.equal(get('notification-banner-message').textContent, '予定のリマインダーがあります');
+});
+
+test('Missing, failed or stalled device checks fall back to a banner after a short grace period', async t => {
+  t.mock.timers.enable({ apis: ['setInterval', 'setTimeout'] });
+  const { get, finish } = setup(t);
+  get('push-settings').dataset.pushActive = 'true';
+  await finish(page());
+  let id = 50;
+  for (const serviceWorker of [undefined, { async getRegistration() { throw new Error('unavailable'); } },
+    { getRegistration: () => new Promise(() => {}) }]) {
+    window.navigator = { serviceWorker };
+    pushRefresh();
+    await finish(page([++id]));
+    assert.equal(get('notification-banner').hidden, true);
+    t.mock.timers.tick(1500);
+    await settle();
+    t.mock.timers.tick(1000);
+    await settle();
+    assert.equal(get('notification-banner').hidden, false);
+    get('notification-dismiss').click();
+  }
+});
+
+test('An OS receipt for the next row cannot displace an earlier, still pending reminder', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { get, finish } = setup(t);
+  get('push-settings').dataset.pushActive = 'true';
+  await finish(page());
+  pushRefresh();
+  await finish(page([81]));
+  t.mock.timers.tick(500);
+  pushRefresh('cf-82');
+  await finish(page([82, 81]));
+  t.mock.timers.tick(1200);
+  await settle();
+  assert.equal(get('notification-banner').hidden, false);
+  pushRefresh('cf-82');
+  await finish(page([82, 81]));
+  assert.equal(get('notification-banner').hidden, false);
+  pushRefresh('cf-81');
+  await finish(page([82, 81]));
+  assert.equal(get('notification-banner').hidden, true);
+});
+
+test('A matching push during grace, a read, hiding the page or opening the inbox cancel pending alerts', async t => {
+  t.mock.timers.enable({ apis: ['setInterval', 'setTimeout'] });
+  const { get, finish } = setup(t);
+  get('push-settings').dataset.pushActive = 'true';
+  await finish(page());
+  const noAlert = async () => {
+    t.mock.timers.tick(2500);
+    await settle();
+    assert.equal(get('notification-banner').hidden, true);
+  };
+  pushRefresh();
+  await finish(page([61]));
+  pushRefresh('cf-61');
+  await finish(page([61]));
+  await noAlert();
+  pushRefresh();
+  await finish(page([62]));
+  pushRefresh();
+  await finish(page([62], 0));
+  await noAlert();
+  pushRefresh();
+  await finish(page([63]));
+  document.hidden = true;
+  document.dispatchEvent(new Event('visibilitychange'));
+  document.hidden = false;
+  document.dispatchEvent(new Event('visibilitychange'));
+  await finish(page([63]));
+  await noAlert();
+  pushRefresh();
+  await finish(page([64]));
+  get('notifications-open').click();
+  get('notification-close').click();
+  await finish(page([64]));
+  await noAlert();
+});
+
+test('An expired session clears a visible banner and stops further requests', async t => {
+  const { get, calls, finish } = setup(t, { hash: '#notifications' });
+  await finish(page());
+  get('notification-preview').click();
+  assert.equal(get('notification-banner').hidden, false);
+  document.dispatchEvent(new Event('cf:refresh-notifications'));
+  calls.at(-1).reject(Object.assign(new Error('signed out'), { status: 401 }));
+  await settle();
+  assert.equal(get('notification-banner').hidden, true);
+  assert.equal(get('notification-badge').hidden, true);
+  document.dispatchEvent(new Event('cf:refresh-notifications'));
+  assert.equal(calls.length, 2);
+});
+
+test('Signing out while the inbox refreshes ignores a late response and hides the preview', async t => {
+  const { get, calls, finish } = setup(t, { hash: '#notifications' });
+  await finish(page([10]));
+  get('notification-preview').click();
+  document.dispatchEvent(new Event('cf:refresh-notifications'));
+  const logout = new Event('submit');
+  Object.defineProperty(logout, 'target', { value: { matches: selector => selector.includes('form.cf-mobile-menu-form') } });
+  document.dispatchEvent(logout);
+  assert.equal(calls.at(-1).options.signal.aborted, true);
+  await finish(page([11]));
+  assert.equal(get('notification-banner').hidden, true);
+  assert.equal(get('notification-list').children.length, 0);
+});
+
+test('Reloading the open inbox and closing it before the reply does not replay alerts', async t => {
+  const { get, finish } = setup(t, { hash: '#notifications' });
+  await finish(page([10]));
+  get('notification-reload').click();
+  get('notification-close').click();
+  await finish(page([11]));
+  assert.equal(get('notification-banner').hidden, true);
+  assert.equal(get('notification-badge').textContent, '1');
 });
 
 test('A read beyond the first page stays read when the inbox refreshes', async t => {

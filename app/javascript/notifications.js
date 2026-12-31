@@ -1,5 +1,8 @@
 const PAGE_SIZE = 20;
 const POLL_MS = 30_000;
+const bannerClock = new Intl.DateTimeFormat('ja-JP', {
+  hour: '2-digit', minute: '2-digit', hourCycle: 'h23'
+});
 const formatter = new Intl.DateTimeFormat('ja-JP', {
   year: 'numeric', month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', hourCycle: 'h23'
 });
@@ -14,6 +17,20 @@ function element(tag, text, className) {
   if (className) node.className = className;
   node.textContent = text;
   return node;
+}
+
+async function displayedReminders() {
+  const tags = new Set();
+  try {
+    const registration = await window.navigator?.serviceWorker?.getRegistration?.('/');
+    const notifications = await registration?.getNotifications?.();
+    if (Array.isArray(notifications)) {
+      for (const notice of notifications) {
+        if (notice?.title === 'ChronoFlow' && notice.body === '予定のリマインダーがあります') tags.add(notice.tag);
+      }
+    }
+  } catch { /* Device notification access is optional. */ }
+  return tags;
 }
 
 function notificationText({ kind, payload }) {
@@ -66,6 +83,11 @@ function mountInbox(get, request, signal, onChange) {
   const bell = get('notifications-open');
   const badge = get('notification-badge');
   const toast = get('notification-toast');
+  const banner = get('notification-banner');
+  const bannerMessage = get('notification-banner-message');
+  const bannerTime = get('notification-banner-time');
+  const dismiss = get('notification-dismiss');
+  const preview = get('notification-preview');
   const status = get('notification-status');
   const list = get('notification-list');
   const all = get('notification-all');
@@ -79,6 +101,10 @@ function mountInbox(get, request, signal, onChange) {
   let newest = null;
   let busy = false;
   let toastTimer;
+  let bannerKind;
+  let bannerId;
+  let pendingReminders;
+  const pushedTags = new Set();
   const receiptLabels = new Map();
   let receiptVersion = 0;
 
@@ -93,22 +119,65 @@ function mountInbox(get, request, signal, onChange) {
     const version = receiptVersion;
     const current = () => version === receiptVersion && panel.open && !signal.aborted && !document.hidden;
     if (!current() || !receiptLabels.size) return;
-    try {
-      const registration = await window.navigator?.serviceWorker?.getRegistration?.('/');
-      if (!current() || !registration?.getNotifications) return;
-      const notifications = await registration.getNotifications();
-      if (!current() || !Array.isArray(notifications)) return;
-      for (const notice of notifications) {
-        if (notice?.title !== 'ChronoFlow' || notice.body !== '予定のリマインダーがあります') continue;
-        const label = receiptLabels.get(notice.tag);
-        if (label) label.textContent = 'この端末で受信を確認';
-      }
-    } catch { /* Device notification access is optional. */ }
+    const tags = await displayedReminders();
+    if (!current()) return;
+    for (const tag of tags) {
+      const label = receiptLabels.get(tag);
+      if (label) label.textContent = 'この端末で受信を確認';
+    }
   }
 
   function dismissToast() {
     clearTimeout(toastTimer);
-    toast.hidden = true;
+    banner.hidden = true;
+    bannerKind = null;
+    bannerId = null;
+    if (document.activeElement === toast || document.activeElement === dismiss) bell.focus({ preventScroll: true });
+  }
+
+  function showBanner(kind, id) {
+    if (signal.aborted || document.hidden || panel.open) return;
+    clearTimeout(toastTimer);
+    pendingReminders = null;
+    bannerId = id;
+    bannerKind = kind;
+    const now = new Date();
+    bannerTime.dateTime = now.toISOString();
+    bannerTime.textContent = bannerClock.format(now);
+    banner.hidden = false;
+    bannerMessage.textContent = kind === 'preview' ? 'アプリ内通知の表示例です'
+      : kind === 'event_reminder' ? '予定のリマインダーがあります'
+      : kind === 'message' ? '新しいメッセージがあります' : '新しい通知があります';
+    toastTimer = setTimeout(dismissToast, 8_000);
+  }
+
+  // A subscription alone does not prove delivery. Give the worker a moment
+  // to display the OS notification, then fall back if the device cannot confirm it.
+  async function announceFresh(rows) {
+    if (document.hidden || panel.open || !rows.length) return;
+    const other = rows.find(row => row.kind !== 'event_reminder');
+    if (other) return showBanner(other.kind, other.id);
+    const ids = pendingReminders || new Set();
+    for (const row of rows) {
+      if (!pushedTags.has('cf-' + row.id)) ids.add(row.id);
+    }
+    if (!ids.size || pendingReminders) return;
+    pendingReminders = ids;
+    if (get('push-settings').dataset.pushActive === 'true') {
+      await new Promise(resolve => setTimeout(resolve, 1000));
+    }
+    if (pendingReminders !== ids) return;
+    let timer;
+    const displayed = await Promise.race([
+      displayedReminders(),
+      new Promise(resolve => { timer = setTimeout(() => resolve(new Set()), 400); })
+    ]);
+    clearTimeout(timer);
+    if (pendingReminders !== ids) return;
+    pendingReminders = null;
+    const fresh = items.find(row => ids.has(row.id) && !row.read_at && row.kind === 'event_reminder' &&
+      !pushedTags.has('cf-' + row.id) && !displayed.has('cf-' + row.id));
+    if (fresh) showBanner(fresh.kind, fresh.id);
   }
 
   function updateControls() {
@@ -125,7 +194,10 @@ function mountInbox(get, request, signal, onChange) {
     badge.textContent = total > 99 ? '99+' : String(total);
     bell.setAttribute('aria-label', total ? '通知、未読' + total + '件' : '通知');
     count.textContent = total ? '未読 ' + total + '件' : '未読なし';
-    if (!total) dismissToast();
+    if (!total) pendingReminders = null;
+    if (bannerKind !== 'preview' && (!total || (bannerId && !rows.some(row => row.id === bannerId && !row.read_at)))) {
+      dismissToast();
+    }
     if (JSON.stringify(items) === JSON.stringify(rows)) return;
     const selected = document.activeElement?.dataset.readId;
     items = rows;
@@ -139,7 +211,7 @@ function mountInbox(get, request, signal, onChange) {
   }
 
   // Keep expanded pages only while there is no gap in the cursor chain.
-  async function load(append) {
+  async function load(append, background) {
     const before = append ? items.at(-1)?.id : null;
     const path = '/api/notifications?limit=' + PAGE_SIZE + (before ? '&before_id=' + before : '');
     const data = await request(path);
@@ -150,20 +222,16 @@ function mountInbox(get, request, signal, onChange) {
     }
     const previous = newest;
     if (!append) {
-      newest = page[0]?.id || 0;
-      if (previous !== null && !panel.open && !document.hidden &&
-          page.some(row => row.id > previous && !row.read_at)) {
-        dismissToast();
-        toast.textContent = '新着通知があります　›';
-        toast.hidden = false;
-        toastTimer = setTimeout(dismissToast, 6000);
-      }
+      newest = Math.max(previous || 0, page[0]?.id || 0);
     }
     const overlap = items.findIndex(row => row.id === page.at(-1)?.id);
     const keepTail = !append && panel.open && data.has_more && overlap >= 0 && overlap < items.length - 1;
     const rows = append ? [...items, ...page] : keepTail ? [...page, ...items.slice(overlap + 1)] : page;
     if (!keepTail) hasMore = data.has_more;
     render(rows, data.unread_count);
+    if (!append && background && previous !== null && data.unread_count > 0) {
+      void announceFresh(page.filter(row => row.id > previous && !row.read_at));
+    }
     void checkReceipts();
     status.textContent = rows.length ? '' : 'まだ通知はありません。';
   }
@@ -190,7 +258,7 @@ function mountInbox(get, request, signal, onChange) {
         render(rows, result.unread_count ?? (every ? 0 : Math.max(0, unread - 1)));
         marking = false;
       }
-      await load(append);
+      await load(append, background);
     } catch {
       if (!signal.aborted) status.textContent = marking
         ? '既読にできませんでした。もう一度お試しください。'
@@ -202,6 +270,7 @@ function mountInbox(get, request, signal, onChange) {
   }
 
   function open() {
+    pendingReminders = null;
     dismissToast();
     if (!panel.open) {
       panel.showModal();
@@ -221,6 +290,28 @@ function mountInbox(get, request, signal, onChange) {
 
   bell.addEventListener('click', open, { signal });
   toast.addEventListener('click', open, { signal });
+  dismiss.addEventListener('click', dismissToast, { signal });
+  preview.addEventListener('click', () => {
+    if (!panel.open || document.hidden) return;
+    panel.close();
+    showBanner('preview');
+  }, { signal });
+  function pauseBanners() {
+    dismissToast();
+    pendingReminders = null;
+    newest = null;
+    pushedTags.clear();
+  }
+  document.addEventListener('visibilitychange', pauseBanners, { signal });
+  window.addEventListener('pagehide', pauseBanners, { signal });
+  document.addEventListener('cf:refresh-notifications', event => {
+    if (document.hidden) return;
+    const tag = event.detail?.tag;
+    if (typeof tag !== 'string' || !/^cf-[1-9]\d{0,18}$/.test(tag)) return;
+    pushedTags.add(tag);
+    if (pushedTags.size > PAGE_SIZE * 2) pushedTags.delete(pushedTags.values().next().value);
+    if (bannerKind === 'event_reminder' && tag === 'cf-' + bannerId) dismissToast();
+  }, { signal });
   close.addEventListener('click', () => panel.close(), { signal });
   panel.addEventListener('close', () => {
     clearReceipts();
@@ -246,7 +337,7 @@ function mountInbox(get, request, signal, onChange) {
   document.addEventListener('cf:open-notifications', open, { signal });
   window.addEventListener('hashchange', onHash, { signal });
   signal.addEventListener('abort', () => {
-    dismissToast();
+    pauseBanners();
     if (panel.open) panel.close();
     bell.setAttribute('aria-expanded', 'false');
     render([], 0);
@@ -406,6 +497,9 @@ export function mountNotifications(root, apiFetch, onChange = () => {}) {
     const timer = setTimeout(cancel, 15_000);
     try {
       return await apiFetch(path, { ...options, signal: controller.signal });
+    } catch (error) {
+      if (error?.status === 401) lifecycle.abort();
+      throw error;
     } finally {
       clearTimeout(timer);
       signal.removeEventListener('abort', cancel);
@@ -425,6 +519,9 @@ export function mountNotifications(root, apiFetch, onChange = () => {}) {
   }, POLL_MS);
   document.addEventListener('visibilitychange', poll, { signal });
   document.addEventListener('cf:refresh-notifications', poll, { signal });
+  document.addEventListener('submit', event => {
+    if (event.target.matches?.('form.cf-logout-form, form.cf-mobile-menu-form')) lifecycle.abort();
+  }, { signal, capture: true });
   document.addEventListener('turbo:before-cache', () => lifecycle.abort(), { signal });
   document.addEventListener('turbo:before-render', () => lifecycle.abort(), { signal });
   signal.addEventListener('abort', () => {

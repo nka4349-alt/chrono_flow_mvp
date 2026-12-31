@@ -11,6 +11,7 @@ self.addEventListener('push', event => {
   const options = {
     body: '予定のリマインダーがあります',
     icon: '/chronoflow-192.png',
+    silent: false,
     lang: 'ja'
   };
   // Only use an opaque reminder identifier for coalescing duplicate deliveries.
@@ -20,12 +21,14 @@ self.addEventListener('push', event => {
   } catch {
     // Empty and malformed messages still get a visible, generic notification.
   }
-  event.waitUntil(Promise.all([
-    self.registration.showNotification('ChronoFlow', options),
-    openHomeWindows().then(windows => {
-      for (const client of windows) client.postMessage({ type: 'cf:refresh-notifications' });
-    }).catch(() => {})
-  ]));
+  event.waitUntil((async () => {
+    await self.registration.showNotification('ChronoFlow', options);
+    try {
+      for (const client of await openHomeWindows()) {
+        client.postMessage({ type: 'cf:refresh-notifications', tag: options.tag });
+      }
+    } catch { /* Display succeeded even if the page has closed. */ }
+  })());
 });
 
 self.addEventListener('notificationclick', event => {
