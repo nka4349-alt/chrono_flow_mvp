@@ -26,6 +26,22 @@ if rails_env == "production"
   else
     preload_app!
   end
+
+  if ENV["REMINDERS_IN_PUMA"] == "true"
+    # Never start a thread in the cluster's pre-fork parent. Puma also
+    # treats an explicit WEB_CONCURRENCY=1 as clustered mode.
+    reminder_worker = nil
+    if ENV["WEB_CONCURRENCY"].to_i.positive?
+      before_worker_boot do |index|
+        reminder_worker = WebReminderWorker.new.start if index.zero?
+      end
+      before_worker_shutdown { reminder_worker&.stop }
+    else
+      after_booted { reminder_worker ||= WebReminderWorker.new.start }
+      after_stopped { reminder_worker&.stop }
+      before_restart { reminder_worker&.stop }
+    end
+  end
 end
 # Specifies the `worker_timeout` threshold that Puma will use to wait before
 # terminating a worker in development environments.

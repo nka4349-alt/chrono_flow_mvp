@@ -75,7 +75,9 @@ Rails.application.routes.draw do
 
     resources :event_requests, only: %i[create update]
 
+    resource :push_subscription, only: %i[show create destroy]
     resources :notifications, only: %i[index] do
+      patch :read_all, on: :collection
       member do
         patch :read
       end

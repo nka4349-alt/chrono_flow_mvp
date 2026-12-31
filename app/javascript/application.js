@@ -1,4 +1,5 @@
 import "@hotwired/turbo-rails"
+import { mountNotifications } from "notifications"
 
 // ChronoFlow front
 
@@ -7,7 +8,7 @@ function getCsrfToken() {
   return el ? el.getAttribute('content') : null;
 }
 
-async function apiFetch(path, { method = 'GET', body = null } = {}) {
+async function apiFetch(path, { method = 'GET', body = null, signal } = {}) {
   const headers = { Accept: 'application/json' };
   const csrf = getCsrfToken();
   if (csrf) headers['X-CSRF-Token'] = csrf;
@@ -17,7 +18,8 @@ async function apiFetch(path, { method = 'GET', body = null } = {}) {
     method,
     headers,
     body: body !== null ? JSON.stringify(body) : null,
-    credentials: 'same-origin'
+    credentials: 'same-origin',
+    signal
   });
 
   const isJson = (res.headers.get('content-type') || '').includes('application/json');
@@ -192,6 +194,7 @@ function cfBootHome() {
 
   // modal
   const modalEl = document.getElementById('cf-event-modal');
+  const notificationsEl = document.getElementById('cf-notifications');
   const modalTitleEl = document.getElementById('cf-event-modal-title');
   const modalMetaEl = document.getElementById('cf-ev-meta');
   const evTitleEl = document.getElementById('cf-ev-title');
@@ -492,6 +495,7 @@ async function submitProblemReport(event) {
   }
 
   function currentMobileScreen() {
+    if (notificationsEl?.open) return 'notifications';
     if (anyModalOpen()) {
       if (modalEl && !modalEl.classList.contains('hidden')) return modalEventId ? 'event_edit' : 'event_new';
       if (shareModalEl && !shareModalEl.classList.contains('hidden')) return 'share_modal';
@@ -579,6 +583,10 @@ async function submitProblemReport(event) {
   }
 
   function closeVisibleModalForMobileBack() {
+    if (notificationsEl?.open) {
+      notificationsEl.close();
+      return true;
+    }
     if (problemReportModalEl && !problemReportModalEl.classList.contains('hidden')) {
       closeProblemReportModal();
       syncMobileActiveState();
@@ -1001,9 +1009,11 @@ async function submitProblemReport(event) {
   function openModal() {
     collapseChatComposer(true);
     if (modalEl) modalEl.classList.remove('hidden');
+    notifications?.setEvent(modalEventId);
   }
 
   function closeModal({ resetChat = true } = {}) {
+    notifications?.clearEvent();
     if (resetChat) resetChatAfterEventMutation();
     if (modalEl) modalEl.classList.add('hidden');
     modalEventId = null;
@@ -1667,12 +1677,14 @@ async function submitProblemReport(event) {
   }
 
   document.addEventListener('keydown', (e) => {
+    if (e.isComposing || e.keyCode === 229) return;
     if (e.key === 'Escape') {
       collapseChatComposer(true);
       closeMobilePanels();
     }
   });
 
+  const notifications = mountNotifications(root, apiFetch, syncMobileActiveState);
   exposeChronoFlowMobileBridge();
 
   ensureColorPalette();
@@ -2086,6 +2098,7 @@ async function submitProblemReport(event) {
   if (chatFormEl) {
     chatFormEl.addEventListener('focusin', () => expandChatComposer());
     chatFormEl.addEventListener('keydown', (event) => {
+      if (event.isComposing || event.keyCode === 229) return;
       if (event.key === 'Tab') expandChatComposer();
       if (event.key === 'Escape') collapseChatComposer();
     });
@@ -2340,6 +2353,7 @@ async function submitProblemReport(event) {
 
   function setChatSubmitting(isSubmitting) {
     chatSendInProgress = !!isSubmitting;
+    if (aiRefreshBtnEl) aiRefreshBtnEl.disabled = chatSendInProgress;
     if (chatSubmitBtnEl) {
       chatSubmitBtnEl.textContent = chatSendInProgress
         ? ((activeChatTab === 'ai' && aiTabAvailable()) ? '相談中...' : '送信中...')
@@ -2399,6 +2413,7 @@ async function submitProblemReport(event) {
     }
 
     const data = await apiFetch(`${endpoint}?limit=80`);
+    if (activeChatTab !== 'human' || endpoint !== chatEndpointFor(chatContext)) return;
     const msgs = data.messages || [];
 
     chatMessagesEl.innerHTML = '';
@@ -2516,6 +2531,12 @@ async function submitProblemReport(event) {
   }
 
   function aiRecommendationDoneMessage(kind, data) {
+    if (['archived', 'dismissed'].includes(data?.recommendation?.status)) {
+      return 'この候補はすでに無効です。操作は行われませんでした。';
+    }
+    if (data?.recommendation?.status === 'accepted_copy' && !('events' in data)) {
+      return 'この候補はすでに反映済みです。';
+    }
     switch (kind) {
       case 'event_update':
         return '予定を変更しました';
@@ -2611,6 +2632,44 @@ async function submitProblemReport(event) {
     scrollChatToLatest();
   }
 
+  // Loading, refreshing and sending all replace the same conversation view.
+  let aiProgress;
+  async function showAiResponse(request, { progress, requireReply = false } = {}) {
+    const requestId = ++aiLoadSeq;
+    const scope = aiScopeKey();
+    const current = () => requestId === aiLoadSeq && activeChatTab === 'ai' && aiTabAvailable() && aiScopeKey() === scope;
+    aiProgress?.remove();
+    aiProgress = null;
+    if (progress) {
+      aiProgress = document.createElement('div');
+      aiProgress.className = 'cf-muted';
+      aiProgress.setAttribute('role', 'status');
+      aiProgress.innerHTML = escapeHtml(progress);
+      chatMessagesEl.appendChild(aiProgress);
+      scrollChatToLatest();
+    }
+
+    try {
+      const data = await request();
+      if (!current()) return;
+      if (!Array.isArray(data?.messages) || !Array.isArray(data.recommendations) ||
+          !data.messages.every(message => typeof message?.body === 'string' && ['user', 'assistant', 'system'].includes(message.role)) ||
+          !data.recommendations.every(item => Number.isSafeInteger(item?.id) && item.id > 0) ||
+          (requireReply && !data.messages.some(message => message.role === 'assistant' && message.body.trim()))) {
+        throw new Error('AIの応答を読み取れませんでした。');
+      }
+      renderAiConversation(data);
+      return data;
+    } catch (error) {
+      if (current()) throw error;
+    } finally {
+      if (requestId === aiLoadSeq) {
+        aiProgress?.remove();
+        aiProgress = null;
+      }
+    }
+  }
+
   async function fetchAiConversation() {
     const scope = aiScopeForCurrentState();
     const params = new URLSearchParams();
@@ -2625,30 +2684,24 @@ async function submitProblemReport(event) {
       return;
     }
 
-    const requestId = ++aiLoadSeq;
-    renderEmptyChat('AIを読み込み中...');
-    const data = await fetchAiConversation();
-    if (requestId !== aiLoadSeq) return;
-
-    renderAiConversation(data);
+    chatMessagesEl.innerHTML = '';
+    const data = await showAiResponse(fetchAiConversation, { progress: 'AIを読み込み中...' });
+    if (!data) return;
 
     const key = aiScopeKey();
     if (allowSeed && !aiSeededScopes.has(key) && !(data.messages || []).length && !(data.recommendations || []).length) {
-      await refreshAiConversation();
-      aiSeededScopes.add(key);
+      if (await refreshAiConversation()) aiSeededScopes.add(key);
     }
   }
 
   async function refreshAiConversation() {
-    if (!aiTabAvailable()) return;
+    if (!aiTabAvailable() || chatSendInProgress) return;
 
     const scope = aiScopeForCurrentState();
-    renderEmptyChat('AIが候補を更新中...');
-    const data = await apiFetch('/api/ai_chat/refresh', {
+    return showAiResponse(() => apiFetch('/api/ai_chat/refresh', {
       method: 'POST',
       body: { scope: scope.scope, group_id: scope.groupId }
-    });
-    renderAiConversation(data);
+    }), { progress: 'AIが候補を更新中...' });
   }
 
   function removeAiRecommendationCard(recommendationId) {
@@ -2667,6 +2720,22 @@ async function submitProblemReport(event) {
     scrollChatToLatest();
   }
 
+  async function acceptAiRecommendation(recommendationId) {
+    const path = `/api/ai_recommendations/${recommendationId}/accept_copy`;
+    const scope = aiScopeKey();
+    try {
+      return await apiFetch(path, { method: 'POST' });
+    } catch (error) {
+      const token = error.data?.confirmation_token;
+      if (error.status !== 409 || error.data?.code !== 'conflict' || typeof token !== 'string' || !token) throw error;
+      if (activeChatTab !== 'ai' || !aiTabAvailable() || scope !== aiScopeKey() ||
+          !chatMessagesEl.querySelector(`[data-recommendation-id="${recommendationId}"]`)) return;
+      if (!window.confirm(error.data.error || '既存の予定と時間が重なります。重ねて追加しますか？')) return;
+      // The confirmation applies only to the exact conflict returned by the server.
+      return apiFetch(path, { method: 'POST', body: { confirmation_token: token } });
+    }
+  }
+
   async function handleAiRecommendationAction(action, recommendationId) {
     if (!recommendationId) return;
 
@@ -2676,9 +2745,9 @@ async function submitProblemReport(event) {
       const recommendationKind = card && card.dataset.recommendationKind ? card.dataset.recommendationKind : '';
       if (aiRecommendationRequiresConfirmation(recommendationKind) && !window.confirm(confirmMessage)) return;
 
-      const data = await apiFetch(`/api/ai_recommendations/${recommendationId}/accept_copy`, {
-        method: 'POST'
-      });
+      const data = await acceptAiRecommendation(recommendationId);
+      if (data === undefined) return;
+      if (!data?.event && !(data?.ok && data.recommendation)) throw new Error('操作結果を確認できませんでした。');
       if (calendar && mode === 'home') calendar.refetchEvents();
       removeAiRecommendationCard(recommendationId);
       alert(aiRecommendationDoneMessage(recommendationKind, data));
@@ -2687,11 +2756,12 @@ async function submitProblemReport(event) {
     }
 
     const feedbackAction = action === 'later' ? 'later' : 'dismissed';
-    await apiFetch(`/api/ai_recommendations/${recommendationId}/feedback`, {
+    const result = await apiFetch(`/api/ai_recommendations/${recommendationId}/feedback`, {
       method: 'POST',
       body: { feedback_action: feedbackAction, status: feedbackAction }
     });
-    await loadAiConversation({ allowSeed: false });
+    if (!result?.ok) throw new Error('操作結果を確認できませんでした。');
+    if (activeChatTab === 'ai' && !chatSendInProgress) await loadAiConversation({ allowSeed: false });
   }
 
   async function renderActiveChatPanel() {
@@ -2821,19 +2891,31 @@ async function submitProblemReport(event) {
 
   if (chatMessagesEl && !chatMessagesEl.dataset.cfAiBound) {
     chatMessagesEl.dataset.cfAiBound = '1';
+    const pendingActions = new Set();
     chatMessagesEl.addEventListener('click', (event) => {
       const target = event.target.closest('[data-ai-rec-action]');
-      if (!target || target.dataset.busy === '1') return;
+      if (!target) return;
       const action = target.dataset.aiRecAction;
       const recommendationId = Number(target.dataset.aiRecId || '0');
-      target.dataset.busy = '1';
-      target.disabled = true;
+      if (!recommendationId || pendingActions.has(recommendationId)) return;
+      const card = chatMessagesEl.querySelector(`[data-recommendation-id="${recommendationId}"]`);
+      const buttons = card?.querySelectorAll?.('[data-ai-rec-action]') || [target];
+      pendingActions.add(recommendationId);
+      buttons.forEach(button => { button.disabled = true; });
       handleAiRecommendationAction(action, recommendationId).catch((e) => {
+        if (e.status === 409 && e.data?.code === 'duplicate') {
+          alert(e.data.error || '同じ予定がすでにあります。');
+          return;
+        }
+        if (e.status === 409 && e.data?.code === 'conflict') {
+          alert('予定の重なりが変わりました。もう一度確認してください。');
+          return;
+        }
         console.error(e);
         alert(`AI操作に失敗: ${e.message}`);
       }).finally(() => {
-        target.dataset.busy = '0';
-        target.disabled = false;
+        pendingActions.delete(recommendationId);
+        buttons.forEach(button => { button.disabled = false; });
       });
     });
   }
@@ -2841,7 +2923,8 @@ async function submitProblemReport(event) {
   if (chatFormEl) {
     chatFormEl.addEventListener('submit', async (e) => {
       e.preventDefault();
-      const text = chatInputEl.value.trim();
+      const draft = chatInputEl.value;
+      const text = draft.trim();
 
       if (!text) {
         setChatInlineError('入力してください。');
@@ -2857,13 +2940,13 @@ async function submitProblemReport(event) {
       try {
         if (activeChatTab === 'ai' && aiTabAvailable()) {
           const scope = aiScopeForCurrentState();
-          const data = await apiFetch('/api/ai_chat/messages', {
+          const data = await showAiResponse(() => apiFetch('/api/ai_chat/messages', {
             method: 'POST',
             body: { scope: scope.scope, group_id: scope.groupId, body: text }
-          });
-          chatInputEl.value = '';
+          }), { requireReply: true });
+          if (!data) return;
+          if (chatInputEl.value === draft) chatInputEl.value = '';
           resizeChatInput();
-          renderAiConversation(data);
           keepChatComposerOpenAfterSend();
           return;
         }
@@ -2874,11 +2957,13 @@ async function submitProblemReport(event) {
           return;
         }
 
-        await apiFetch(endpoint, {
+        const data = await apiFetch(endpoint, {
           method: 'POST',
           body: { body: text }
         });
-        chatInputEl.value = '';
+        if (activeChatTab !== 'human' || endpoint !== chatEndpointFor(chatContext)) return;
+        if (!data?.message) throw new Error('送信結果を確認できませんでした。');
+        if (chatInputEl.value === draft) chatInputEl.value = '';
         resizeChatInput();
         await loadHumanChatMessages();
         keepChatComposerOpenAfterSend();

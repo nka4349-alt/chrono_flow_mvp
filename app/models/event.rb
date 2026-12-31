@@ -53,11 +53,16 @@ class Event < ApplicationRecord
 
   before_validation :normalize_color
   before_validation :normalize_all_day_for_timed_range
+  after_update :reschedule_reminders, if: -> { saved_change_to_start_at? || saved_change_to_all_day? }
   before_destroy :nullify_ai_recommendation_event_references
 
   validate :end_after_start
 
   private
+
+  def reschedule_reminders
+    EventReminder.reschedule_for!(self)
+  end
 
   def nullify_ai_recommendation_event_references
     return unless defined?(AiRecommendation)

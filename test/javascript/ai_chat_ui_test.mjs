@@ -23,6 +23,9 @@ function chatView() {
     chatInputEl: { value: '' },
     chatSubmitBtnEl: {},
     chatSendInProgress: false,
+    aiLoadSeq: 0,
+    aiRefreshBtnEl: {},
+    aiScopeKey: () => 'home:home',
     activeChatTab: 'ai',
     aiTabAvailable: () => true
   });

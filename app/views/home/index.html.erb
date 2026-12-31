@@ -14,6 +14,14 @@
       </div>
       <div class="cf-main-actions">
         <button id="cf-mode-home" class="cf-btn small" type="button">個人</button>
+        <button id="cf-notifications-open" class="cf-btn small" type="button" aria-label="通知" title="通知"
+                aria-haspopup="dialog" aria-controls="cf-notifications" aria-expanded="false">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"
+               stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M18.5 10a6.5 6.5 0 0 0-13 0c0 5-2.5 5-2.5 7h18c0-2-2.5-2-2.5-7Z M10 20a2.2 2.2 0 0 0 4 0 M12 2v1.5" />
+          </svg>
+          <span id="cf-notification-badge" aria-hidden="true" hidden></span>
+        </button>
         <div class="cf-plus-wrap">
         <button id="cf-create-group" class="cf-btn small" type="button" aria-haspopup="menu" aria-expanded="false">＋</button>
         <div id="cf-create-menu" class="cf-create-menu hidden" role="menu" aria-label="作成メニュー">
@@ -43,6 +51,7 @@
 
 
   <div id="cf-mobile-overlay" class="cf-mobile-overlay" aria-hidden="true"></div>
+  <%= render "home/notifications" %>
 
   <div id="cf-mobile-menu" class="cf-mobile-menu" role="menu" aria-label="モバイルメニュー">
     <button id="cf-mobile-menu-home" class="cf-mobile-menu-btn" type="button">個人</button>
@@ -152,6 +161,26 @@
           <label>自由記述</label>
           <textarea id="cf-ev-notes" rows="4"></textarea>
         </div>
+
+        <section id="cf-reminders" aria-labelledby="cf-reminders-title">
+          <strong id="cf-reminders-title">自分へのリマインダー</strong>
+          <div id="cf-reminder-controls" hidden>
+            <label id="cf-reminder-label" for="cf-reminder-offset">通知するタイミング</label>
+            <select id="cf-reminder-offset">
+              <option id="cf-reminder-at-start" value="0">開始時刻</option>
+              <option value="5">5分前</option>
+              <option value="10" selected>10分前</option>
+              <option value="15">15分前</option>
+              <option value="30">30分前</option>
+              <option value="60">1時間前</option>
+              <option value="1440">1日前</option>
+            </select>
+            <button id="cf-reminder-add" type="button">追加</button>
+          </div>
+          <p id="cf-reminder-status" role="status"></p>
+          <button id="cf-reminder-retry" type="button" hidden>再読み込み</button>
+          <ul id="cf-reminder-list" aria-label="通知待ちのリマインダー"></ul>
+        </section>
 
         <div class="cf-modal-actions">
           <button id="cf-ev-save" class="cf-btn" type="button">保存</button>

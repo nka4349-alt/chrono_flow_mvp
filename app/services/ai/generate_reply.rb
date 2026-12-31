@@ -523,6 +523,12 @@ module Ai
 
     def clean_recommendation_title(value)
       title = value.to_s.strip
+      # Quoted names have already been isolated by the parser. The first
+      # character can be a particle and the last word can look like a command.
+      @literal_titles ||= @user_message.unicode_normalize(:nfkc)
+        .scan(/「([^」]*)」|『([^』]*)』|"([^"]*)"/).flatten.compact.map(&:strip).reject(&:blank?)
+      return title if @literal_titles.any? { |name| title == name || title.start_with?("#{name}(") }
+
       title = title.gsub(/\A(?:から|まで|以降|の間|間で|間に)+/, '')
       title = title.gsub(/\A(?:に|は|で|を|と|の|から)+/, '')
       title = title.gsub(/(?:を)?(?:入れてください|入れて|入れる|追加してください|追加して|追加|登録してください|登録して|登録|作ってください|作って|作る|確保してください|確保して|確保|お願いします|お願い|してください|して)\z/, '')

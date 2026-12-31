@@ -13,4 +13,19 @@ class Notification < ApplicationRecord
   }, _default: :event_changed
 
   scope :unread, -> { where(read_at: nil) }
+  scope :pending_friend_requests, -> { friend_request.where("COALESCE(payload ->> 'status', 'pending') = 'pending'") }
+
+  # Store the work in the same transaction as the in-app reminder. No network
+  # calls or new subscriptions while handling a calendar request.
+  after_create :queue_reminder_push, if: :event_reminder?
+
+  private
+
+  def queue_reminder_push
+    return unless PushSubscription.configured?
+
+    user.push_subscriptions.lock('FOR KEY SHARE').pluck(:id).each do |subscription_id|
+      PushDelivery.create!(notification_id: id, push_subscription_id: subscription_id, available_at: Time.current)
+    end
+  end
 end

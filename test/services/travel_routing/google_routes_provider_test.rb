@@ -461,6 +461,10 @@ class TravelRoutingGoogleRoutesProviderTest < ActiveSupport::TestCase
     add.call("routes missing", "no_route", code: "no_route") { |d, _r| d.delete("routes") }
     add.call("routes empty", "no_route", code: "no_route") { |d, _r| d["routes"] = [] }
     add.call("route shape", "route_shape_invalid") { |d, _r| d["routes"] = {} }
+    [nil, false].each do |tail|
+      add.call("trailing route #{tail.inspect}", "route_shape_invalid") { |d, _r| d["routes"] << tail }
+      add.call("trailing leg #{tail.inspect}", "transit_legs_invalid") { |d, _r| d["routes"].first["legs"] << tail }
+    end
     add.call("geocoding missing", "geocoding_missing") { |d, _r| d.delete("geocodingResults") }
     add.call("partial geocoding", "geocoding_partial") { |d, _r| d["geocodingResults"]["origin"]["partialMatch"] = true }
     add.call("malformed partial flag", "geocoding_invalid") { |d, _r| d["geocodingResults"]["origin"]["partialMatch"] = "false" }

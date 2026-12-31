@@ -144,7 +144,7 @@ module TravelRouting
       # Protobuf JSON can omit an empty repeated field such as routes.
       return failure("no_route") if !document.key?("routes") && (document.keys - ["geocodingResults"]).empty?
       return failure("no_route") if routes == []
-      raise InvalidResponse.new("route_shape_invalid") unless routes.is_a?(Array) && routes.one? && routes.first.is_a?(Hash)
+      raise InvalidResponse.new("route_shape_invalid") unless routes.is_a?(Array) && routes.length == 1 && routes.first.is_a?(Hash)
 
       validate_geocoding!(document["geocodingResults"], body)
       route = routes.first
@@ -296,7 +296,7 @@ module TravelRouting
       end
 
       legs = route["legs"]
-      raise InvalidResponse.new("transit_legs_invalid") unless legs.is_a?(Array) && legs.one? && legs.first.is_a?(Hash)
+      raise InvalidResponse.new("transit_legs_invalid") unless legs.is_a?(Array) && legs.length == 1 && legs.first.is_a?(Hash)
 
       steps = legs.first["steps"]
       raise InvalidResponse.new("transit_steps_invalid") unless steps.is_a?(Array) && steps.length.between?(1, MAX_STEPS)

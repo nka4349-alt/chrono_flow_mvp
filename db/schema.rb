@@ -10,7 +10,7 @@
 #
 # It's strongly recommended that you check this file into your version control system.
 
-ActiveRecord::Schema[7.1].define(version: 2026_09_21_121000) do
+ActiveRecord::Schema[7.1].define(version: 2026_12_31_040000) do
   # These are extensions that must be enabled in order to support this database
   enable_extension "plpgsql"
 
@@ -323,6 +323,7 @@ ActiveRecord::Schema[7.1].define(version: 2026_09_21_121000) do
     t.datetime "updated_at", null: false
     t.index ["event_id", "user_id", "remind_at"], name: "index_event_reminders_unique_event_user_time", unique: true
     t.index ["event_id"], name: "index_event_reminders_on_event_id"
+    t.index ["remind_at"], name: "index_pending_reminders_due", where: "(status = 0)"
     t.index ["user_id", "status", "remind_at"], name: "index_event_reminders_on_user_id_and_status_and_remind_at"
     t.index ["user_id"], name: "index_event_reminders_on_user_id"
   end
@@ -545,6 +546,7 @@ ActiveRecord::Schema[7.1].define(version: 2026_09_21_121000) do
     t.datetime "read_at"
     t.datetime "created_at", null: false
     t.datetime "updated_at", null: false
+    t.index ["user_id", "id"], name: "index_notifications_on_user_id_and_id"
     t.index ["user_id", "read_at"], name: "index_notifications_on_user_id_and_read_at"
     t.index ["user_id"], name: "index_notifications_on_user_id"
   end
@@ -588,6 +590,28 @@ ActiveRecord::Schema[7.1].define(version: 2026_09_21_121000) do
     t.index ["status", "created_at"], name: "idx_problem_reports_status_created"
     t.index ["user_id", "created_at"], name: "idx_problem_reports_user_created"
     t.index ["user_id"], name: "index_problem_reports_on_user_id"
+  end
+
+  create_table "push_deliveries", force: :cascade do |t|
+    t.bigint "notification_id", null: false
+    t.bigint "push_subscription_id", null: false
+    t.datetime "available_at", null: false
+    t.integer "attempts", default: 0, null: false
+    t.datetime "created_at", null: false
+    t.datetime "updated_at", null: false
+    t.index ["available_at"], name: "index_push_deliveries_on_available_at"
+    t.index ["notification_id", "push_subscription_id"], name: "idx_on_notification_id_push_subscription_id_e384100112", unique: true
+    t.index ["push_subscription_id"], name: "index_push_deliveries_on_push_subscription_id"
+  end
+
+  create_table "push_subscriptions", force: :cascade do |t|
+    t.bigint "user_id", null: false
+    t.string "endpoint_digest", null: false
+    t.text "encrypted_subscription", null: false
+    t.datetime "created_at", null: false
+    t.datetime "updated_at", null: false
+    t.index ["endpoint_digest"], name: "index_push_subscriptions_on_endpoint_digest", unique: true
+    t.index ["user_id"], name: "index_push_subscriptions_on_user_id"
   end
 
   create_table "secretary_creation_proposals", force: :cascade do |t|
@@ -820,6 +844,9 @@ ActiveRecord::Schema[7.1].define(version: 2026_09_21_121000) do
   add_foreign_key "problem_reports", "ai_recommendations"
   add_foreign_key "problem_reports", "ai_usage_events"
   add_foreign_key "problem_reports", "users"
+  add_foreign_key "push_deliveries", "notifications", on_delete: :cascade
+  add_foreign_key "push_deliveries", "push_subscriptions", on_delete: :cascade
+  add_foreign_key "push_subscriptions", "users", on_delete: :cascade
   add_foreign_key "secretary_creation_proposals", "users", on_delete: :cascade
   add_foreign_key "secretary_mutation_audits", "secretary_mutation_proposals", on_delete: :cascade
   add_foreign_key "secretary_mutation_outbox_entries", "secretary_mutation_proposals", on_delete: :cascade

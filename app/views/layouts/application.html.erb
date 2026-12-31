@@ -6,13 +6,17 @@
     <%= csrf_meta_tags %>
     <%= csp_meta_tag %>
 
-    <%= stylesheet_link_tag "application", "data-turbo-track": "reload" %>
+    <%= stylesheet_link_tag "application", "notifications", "data-turbo-track": "reload" %>
+    <link rel="manifest" href="/manifest.webmanifest">
+    <link rel="apple-touch-icon" href="/chronoflow-192.png">
+    <meta name="theme-color" content="#08112b">
 
     <!-- FullCalendar -->
     <script src="https://cdn.jsdelivr.net/npm/fullcalendar@6.1.20/index.global.min.js"></script>
 
     <!-- app/javascript/application.js -->
     <%= javascript_importmap_tags %>
+    <%= javascript_import_module_tag "push_settings" %>
   </head>
 
   <body>

@@ -146,12 +146,10 @@ module Api
       if recommendation
         sanitized['all_day'] = normalized_recommendation_all_day(recommendation)
         sanitized['allDay'] = sanitized['all_day']
-        sanitized['title'] = clean_recommendation_title(sanitized['title']) if sanitized['title'].present?
       end
       if sanitized['events'].is_a?(Array)
         sanitized['events'] = sanitized['events'].map do |event_payload|
           event_hash = event_payload.respond_to?(:to_h) ? event_payload.to_h.stringify_keys : {}
-          event_hash['title'] = clean_recommendation_title(event_hash['title']) if event_hash['title'].present?
           event_hash['all_day'] = normalized_payload_all_day(event_hash)
           event_hash['allDay'] = event_hash['all_day']
           event_hash
@@ -185,7 +183,7 @@ module Api
         id: recommendation.id,
         kind: recommendation.kind,
         status: recommendation.status,
-        title: clean_recommendation_title(recommendation.title),
+        title: recommendation.title,
         description: recommendation.description,
         reason: recommendation.reason,
         start_at: recommendation.start_at&.iso8601,
@@ -229,14 +227,6 @@ module Api
       Time.zone.parse(value.to_s)
     rescue StandardError
       nil
-    end
-
-    def clean_recommendation_title(value)
-      title = value.to_s.strip
-      title = title.gsub(/\A(?:から|まで|以降|の間|間で|間に)+/, '')
-      title = title.gsub(/\A(?:に|は|で|を|と|の|から)+/, '')
-      title = title.gsub(/\A[\s、。,.，．・:：;；]+|[\s、。,.，．・:：;；]+\z/, '').strip
-      title.presence || '候補イベント'
     end
   end
 end
